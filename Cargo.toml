@@ -1,0 +1,19 @@
+[package]
+name = "vidaa-su"
+version = "0.2.0"
+edition = "2021"
+
+[[bin]]
+name = "vidaa-su"
+path = "src/main.rs"
+
+[profile.release]
+# The daemon is I/O bound, not compute bound, but it copies every byte of
+# shell output, so keep the optimiser on speed rather than size.
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+# Keep unwinding: a panic in one session must not take the daemon (and every
+# other session) down with it.
+panic = "unwind"
+strip = true
