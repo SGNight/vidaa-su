@@ -28,11 +28,16 @@ export PATH=$BASE/bin:$PATH
 # The pidfile is read ONCE, with no test first: a test and a read are two
 # moments, and the daemon removes its own pidfile as it exits - between
 # the two, the file is gone and the read fails.  One read, no window.
+# The cmdline has to START with the binary's path.  A loose "does it
+# mention vidaa-su" match also matches this very script
+# (/bin/sh /var/local/vidaa-su-service.sh), so a pid that the kernel
+# handed to one of these shells after a reboot would look like a live
+# daemon - and the root lane would never come up.
 SPID=$(cat $PIDFILE 2>/dev/null)
 if [ -n "$SPID" ] && [ -d "/proc/$SPID" ]; then
   CL=$(cat "/proc/$SPID/cmdline" 2>/dev/null)
   case "$CL" in
-    *vidaa-su*) case "$CL" in *--host*) ;; *) exit 0 ;; esac ;;
+    "$BIN"*) case "$CL" in *--host*) ;; *) exit 0 ;; esac ;;
   esac
 fi
 
