@@ -11,7 +11,7 @@ apps.
 ## Features
 
 - **One static binary** - `std` only, cross-compiled to
-  `armv7-unknown-linux-musleabihf`; 533 KB on the TV, nothing to install
+  `armv7-unknown-linux-musleabihf`; 537 KB on the TV, nothing to install
   beside it.
 - **Two lanes** - a plain root shell (2323) and a command lane (2324) whose
   output is exactly what the command printed.
@@ -21,6 +21,11 @@ apps.
   one.
 - **LAN-scoped by the daemon** - it serves the TV's own home network and
   refuses anything else, which iptables cannot do on this firmware.
+- **No password** - this is a root shell on the TV, and the only thing
+  between it and the rest of the household network is the check above.
+  Keep the TV on a network you trust.  To take the lane down, make the
+  binary non-executable (`chmod -x /var/local/vidaa-su`) - the boot
+  supervisor then leaves it alone.  `chmod 755` brings it back.
 - **Never-touch paths** - `PUSH` refuses `/OAD`, the read-only system
   partitions, the raw eMMC, the factory-reset trigger and the OTA marker. A
   match is a refusal, never a warning.
@@ -38,7 +43,7 @@ the TV, and nothing else is needed from another project.
 
 ```sh
 ./scripts/build.sh        # target/armv7-unknown-linux-musleabihf/release/vidaa-su
-cargo test --release      # 15 tests
+cargo test --release      # 17 tests
 ```
 
 ### 2. Put it on the TV
