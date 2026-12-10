@@ -16,7 +16,9 @@ apps.
 - **Two lanes** - a plain root shell (2323) and a command lane (2324) whose
   output is exactly what the command printed.
 - **Raw file transfer** - `PUSH` and `PULL` move bytes with no base64, no
-  shell and no echo.
+  shell and no echo.  A push lands on a temp file and is renamed over the
+  target, so a push that dies half way leaves the old file, not a broken
+  one.
 - **LAN-scoped by the daemon** - it serves the TV's own home network and
   refuses anything else, which iptables cannot do on this firmware.
 - **Never-touch paths** - `PUSH` refuses `/OAD`, the read-only system
@@ -104,6 +106,11 @@ vidaa-su --host <tv-ip> status
 `status` prints the daemon's pid, the resolver the TV sees and the apps it
 knows.  A daemon that is not up answers with a **refused** connection, not
 a timeout - the difference tells you whether anything is listening.
+
+`dns_filter: present` says the adblocker filter is running on the TV.  It
+looks at the pid in the filter's pidfile and reads that process' command
+line, so a pidfile left over from before a reboot is not mistaken for a
+live resolver.
 
 ### 5. The firewall
 

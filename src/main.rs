@@ -134,6 +134,9 @@ const LAUNCH_REQUEST: &str = "/var/local/alvidaa/launch.request";
 const LAUNCH_ACK: &str = "/var/local/alvidaa/launch.ack";
 
 static SESSIONS: AtomicUsize = AtomicUsize::new(0);
+/// Numbers the temp files of concurrent pushes, so two pushes to the same
+/// path cannot pick the same name.
+static PUSH_SEQ: AtomicUsize = AtomicUsize::new(0);
 static CMD_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 /// Set by --allow-any: the home-network check on the peers is off.
 static ALLOW_ANY: AtomicBool = AtomicBool::new(false);
@@ -176,23 +179,25 @@ extern "C" {
 /// up" - that mistake is how a reboot leaves the root lane dead for
 /// good. The daemon's own cmdline is "vidaa-su -p PORT ..."; the
 /// client half of the same binary is a one-shot that carries --host.
-fn cmdline_is_daemon(raw: &[u8]) -> bool {
+/// The filter is a different binary, so the caller says which name it
+/// expects.
+fn cmdline_is_daemon(raw: &[u8], binary: &str) -> bool {
     let text = String::from_utf8_lossy(raw);
     let mut args = text.split('\0').filter(|arg| !arg.is_empty());
     let argv0 = match args.next() {
         Some(argv0) => argv0,
         None => return false,
     };
-    if !argv0.ends_with("vidaa-su") {
+    if !argv0.ends_with(binary) {
         return false;
     }
     !args.any(|arg| arg == "--host")
 }
 
 /// Is the daemon running under this pid?
-fn pid_is_daemon(pid: u32) -> bool {
+fn pid_is_daemon(pid: u32, binary: &str) -> bool {
     match fs::read(format!("/proc/{}/cmdline", pid)) {
-        Ok(raw) => cmdline_is_daemon(&raw),
+        Ok(raw) => cmdline_is_daemon(&raw, binary),
         Err(_) => false,
     }
 }
@@ -379,6 +384,44 @@ fn euid() -> Option<u32> {
         }
     }
     None
+}
+
+/// Write a file so a reader never sees half of it.
+///
+/// The bytes land on a temp file next to the target and are renamed over
+/// it: a push that dies half way leaves the old file, not a broken one.
+/// The daemon binary itself is pushed this way, and a half-written binary
+/// is a dead root lane.
+///
+/// The parent directory is checked too: /var/local is world writable, so
+/// an app user could make it a symlink and aim the root daemon's write at
+/// the OTA lane or the engine's own tree.  The launch request refuses the
+/// same thing, so it is refused here as well.
+fn write_atomic(path: &str, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    let target = Path::new(path);
+    let parent = target.parent().unwrap_or(Path::new("/"));
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a symlink - refusing to write through it", parent.display()),
+            ));
+        }
+    }
+    let seq = PUSH_SEQ.fetch_add(1, Ordering::SeqCst);
+    let temp = parent.join(format!(".alvidaa-push-{}-{}", std::process::id(), seq));
+    let written = (|| -> std::io::Result<()> {
+        fs::write(&temp, bytes)?;
+        if let Some(bits) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp, fs::Permissions::from_mode(bits))?;
+        }
+        fs::rename(&temp, target)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written
 }
 
 /// One session: the socket becomes the shell's stdin/stdout/stderr.
@@ -668,12 +711,17 @@ fn status_payload() -> String {
         })
         .unwrap_or_else(|| "unknown".to_string());
     out.push_str(&format!("resolver: {}\n", resolver));
+    // The filter is "present" only when the pid in its pidfile is a live
+    // filter: after a reboot the pidfile still names a pid, and the kernel
+    // may have handed it to something else.
+    let filter_pid = fs::read_to_string("/var/local/vidaa-adblocker/vidaa-adblocker.pid")
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok());
     out.push_str(&format!(
         "dns_filter: {}\n",
-        if Path::new("/var/local/vidaa-adblocker/vidaa-adblocker.pid").exists() {
-            "present"
-        } else {
-            "absent"
+        match filter_pid {
+            Some(pid) if pid_is_daemon(pid, "vidaa-adblocker") => "present",
+            _ => "absent",
         }
     ));
     out.push_str(&format!("apps: {}\n", app_list().len()));
@@ -909,17 +957,11 @@ fn handle_cmd(mut stream: TcpStream, shell: &str) {
                 reply_err(&mut stream, "short push payload");
                 return;
             }
-            match fs::write(&path, &buffer) {
-                Ok(()) => {
-                    // A pushed script arrives without the exec bit unless
-                    // the client asks for it.
-                    if let Some(bits) = mode.as_deref().and_then(|m| u32::from_str_radix(m, 8).ok()) {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            fs::set_permissions(&path, fs::Permissions::from_mode(bits));
-                    }
-                    reply(&mut stream, 0, format!("{}\n", buffer.len()).as_bytes())
-                }
+            // A pushed script arrives without the exec bit unless the
+            // client asks for it.
+            let bits = mode.as_deref().and_then(|m| u32::from_str_radix(m, 8).ok());
+            match write_atomic(&path, &buffer, bits) {
+                Ok(()) => reply(&mut stream, 0, format!("{}\n", buffer.len()).as_bytes()),
                 Err(error) => reply_err(&mut stream, &format!("cannot write {}: {}", path, error)),
             }
         }
@@ -1221,7 +1263,7 @@ fn main() {
             // and the daemon must take it over, not refuse to start.
             if let Ok(text) = fs::read_to_string(path) {
                 if let Ok(pid) = text.trim().parse::<u32>() {
-                    if pid_is_daemon(pid) {
+                    if pid_is_daemon(pid, "vidaa-su") {
                         eprintln!("vidaa-su: already running (pid {})", pid);
                         std::process::exit(2);
                     }
@@ -1484,7 +1526,7 @@ mod tests {
     #[test]
     fn a_daemon_cmdline_is_recognised() {
         let raw = b"/var/local/vidaa-su\0-p\02323\0--pidfile\0/var/local/vidaa-su.pid\0";
-        assert!(cmdline_is_daemon(raw));
+        assert!(cmdline_is_daemon(raw, "vidaa-su"));
     }
 
     #[test]
@@ -1492,14 +1534,24 @@ mod tests {
         // The same binary in client mode must never be mistaken for the
         // daemon, or a stale pidfile would lock the lane out.
         let raw = b"/var/local/vidaa-su\0--host\0192.0.2.107\0status\0";
-        assert!(!cmdline_is_daemon(raw));
+        assert!(!cmdline_is_daemon(raw, "vidaa-su"));
     }
 
     #[test]
     fn another_program_is_not_the_daemon() {
         let raw = b"/usr/sbin/mosquitto\0-c\0/etc/mosquitto.conf\0";
-        assert!(!cmdline_is_daemon(raw));
-        assert!(!cmdline_is_daemon(b""));
+        assert!(!cmdline_is_daemon(raw, "vidaa-su"));
+        assert!(!cmdline_is_daemon(b"", "vidaa-su"));
+    }
+
+    #[test]
+    fn the_filter_daemon_is_recognised_by_its_own_name() {
+        // The status line reads the filter's pidfile, but the check used
+        // to insist on the su binary's name, so dns_filter could never
+        // report "present" and the health check always looked broken.
+        let raw = b"/var/local/vidaa-adblocker/vidaa-adblocker\0--listen\0127.0.0.1\0";
+        assert!(cmdline_is_daemon(raw, "vidaa-adblocker"));
+        assert!(!cmdline_is_daemon(raw, "vidaa-su"));
     }
 
     #[test]
@@ -1578,5 +1630,38 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(text, "hello");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_push_writes_the_file_atomically() {
+        let dir = format!("/tmp/vidaa-su-atomic-{}", std::process::id());
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let path = format!("{}/target", dir);
+        write_atomic(&path, b"new", Some(0o755)).expect("write");
+        assert_eq!(fs::read(&path).expect("read"), b"new");
+        // the mode the client asked for
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(&path).expect("meta").permissions().mode() & 0o777
+        };
+        assert_eq!(mode, 0o755);
+        // no temp file is left behind
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".alvidaa-push"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {:?}", leftovers);
+        // a write through a symlinked parent is refused
+        let link = format!("{}/link", dir);
+        std::os::unix::fs::symlink("/tmp", &link).expect("symlink");
+        let refused = write_atomic(&format!("{}/through", link), b"x", None);
+        assert!(
+            refused.is_err(),
+            "a write through a symlinked parent must be refused"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
