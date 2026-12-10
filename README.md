@@ -8,6 +8,12 @@ fast command lane on port 2324. Run on a host with `--host`, the same file
 runs a command on the TV, pulls and pushes files, reboots it and launches
 apps.
 
+The measurements, the traps and the reasoning behind this lane are in the
+[alvidaa](https://github.com/SGNight/alvidaa) project, under
+`docs/models/55M650ME/V0000.09.09C.P0930/`. Its sibling project is
+[vidaa-adblocker](https://github.com/SGNight/vidaa-adblocker), the DNS filter
+that runs on the same TV.
+
 ## Features
 
 - **One static binary** - `std` only, cross-compiled to
@@ -98,7 +104,7 @@ the stock boot script offers is the hook it already runs:
 ```
 
 so the same service script goes into `/var/local/otaTest.sh`, or into any
-script that it calls.  The [alvidaa project](https://github.com/carteakey/alvidaa)
+script that it calls.  The [alvidaa project](https://github.com/SGNight/alvidaa)
 does exactly this; its measured version is under
 `docs/models/55M650ME/V0000.09.09C.P0930/`.
 
@@ -158,7 +164,7 @@ pidfile and one log.
 Toshiba 55M650ME, `V0000.09.09C.P0930`, VIDAA `U09.09`, MTK9602 (armv7l) - a
 TV with no port 22 and no dropbear, which is why the root lane had to be
 built first. The measurements and the traps are in the
-[alvidaa project](https://github.com/carteakey/alvidaa), under
+[alvidaa project](https://github.com/SGNight/alvidaa), under
 `docs/models/55M650ME/V0000.09.09C.P0930/`.
 
 ## License
