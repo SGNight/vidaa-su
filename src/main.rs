@@ -356,18 +356,24 @@ fn peer_allowed(stream: &TcpStream) -> bool {
     };
     match (peer.ip(), local.ip()) {
         (std::net::IpAddr::V4(peer), std::net::IpAddr::V4(local)) => {
-            // The same /16: the TV's home network.
+            // The TV's own subnet, from the mask in /proc/net/route.  A
+            // /16 is not "the home network" on a /24 - it is 65k
+            // addresses wide, and it reaches into the guest VLANs.
+            //
+            // When the mask cannot be read the daemon cannot tell the
+            // LAN from the rest, so it refuses: a root lane that fails
+            // open is the hole this check exists to close.
             let p = peer.octets();
             let l = local.octets();
-            if p[0] != l[0] || p[1] != l[1] {
-                return false;
-            }
-            // And the same subnet, when the TV's own mask says which one
-            // that is: the /16 alone is 65k addresses wide, which is not
-            // "the home network" on a /24.
             match lan_mask() {
                 Some(mask) => same_subnet(p, l, mask),
-                None => true,
+                None => {
+                    eprintln!(
+                        "vidaa-su: the TV's own network is unknown - refusing the peer {}",
+                        peer
+                    );
+                    false
+                }
             }
         }
         (std::net::IpAddr::V6(peer), std::net::IpAddr::V6(local)) => {
@@ -2654,6 +2660,21 @@ mod tests {
         let other = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
                      wlan0\t00000000\t011FA8C0\t0003\t0\t0\t0\t00FFFFFF\n";
         assert_eq!(mask_from_route_table(other), Some([255, 255, 255, 0]));
+    }
+
+    #[test]
+    fn the_peer_check_is_the_tv_own_subnet_and_not_a_guess() {
+        // The /24 the TV joined: a peer on it is in, a neighbour one
+        // step up is not, and the /16 the old check used is not enough.
+        let mask = [255u8, 255, 255, 0];
+        assert!(same_subnet([192, 168, 31, 10], [192, 168, 31, 107], mask));
+        assert!(!same_subnet([192, 168, 32, 10], [192, 168, 31, 107], mask));
+        assert!(!same_subnet([192, 168, 0, 10], [192, 168, 31, 107], mask));
+        assert!(!same_subnet([10, 0, 0, 1], [192, 168, 31, 107], mask));
+        // On a wider network the mask decides, and the old /16 test
+        // would have refused a peer that is actually on the same LAN.
+        let wide = [255u8, 0, 0, 0];
+        assert!(same_subnet([10, 1, 2, 3], [10, 99, 1, 1], wide));
     }
 
     #[test]
