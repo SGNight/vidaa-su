@@ -946,18 +946,31 @@ fn client_token_path(explicit: &str) -> Option<String> {
     None
 }
 
+/// The outcome of a handshake.
+#[derive(PartialEq)]
+enum Auth {
+    /// The client proved it holds the token.
+    Ok,
+    /// The client answered, and the answer was wrong: a guess.
+    Wrong,
+    /// The client went away without answering.  A port check, a scanner
+    /// or a probe is not a guess, and it must not be counted as one:
+    /// five of them used to lock the owner's own host out of its lane.
+    Silent,
+}
+
 /// The server's half of the handshake: a fresh nonce, and the check of the
 /// client's answer.
 ///
 /// The answer is HMAC-SHA256(token, "vidaa-su-v1 <nonce>"), so the secret
 /// never crosses the wire, and a captured answer is worth nothing: the
 /// nonce is fresh for every connection.
-fn server_auth(stream: &mut TcpStream, token: &[u8]) -> bool {
+fn server_auth(stream: &mut TcpStream, token: &[u8]) -> Auth {
     let nonce = match crypto::random_bytes(16) {
         Some(bytes) => bytes,
         None => {
             eprintln!("vidaa-su: no entropy source - cannot authenticate a client");
-            return false;
+            return Auth::Silent;
         }
     };
     let challenge = crypto::hex_encode(&nonce);
@@ -965,27 +978,32 @@ fn server_auth(stream: &mut TcpStream, token: &[u8]) -> bool {
         .write_all(format!("CHALLENGE {}\n", challenge).as_bytes())
         .is_err()
     {
-        return false;
+        return Auth::Silent;
     }
     let _ = stream.flush();
     let answer = match read_line(stream, 256, Instant::now() + Duration::from_secs(10)) {
         Ok(line) => line,
-        Err(_) => return false,
+        // The client hung up: it never guessed anything.
+        Err(_) => return Auth::Silent,
     };
     let tag = match answer.trim().strip_prefix("AUTH ") {
         Some(tag) => tag.trim().to_string(),
-        None => return false,
+        None => return Auth::Wrong,
     };
     let tag = match crypto::hex_decode(&tag) {
         Some(bytes) => bytes,
-        None => return false,
+        None => return Auth::Wrong,
     };
     let expected =
         crypto::hmac_sha256(token, format!("{} {}", AUTH_CONTEXT, challenge).as_bytes());
     if !crypto::constant_time_eq(&tag, &expected) {
-        return false;
+        return Auth::Wrong;
     }
-    stream.write_all(b"AUTHOK\n").is_ok() && stream.flush().is_ok()
+    if stream.write_all(b"AUTHOK\n").is_err() {
+        return Auth::Silent;
+    }
+    let _ = stream.flush();
+    Auth::Ok
 }
 
 /// The client's half of the handshake.
@@ -1329,13 +1347,21 @@ fn serve(mut stream: TcpStream, shell: &str, token: &[u8], session: Duration) {
     if !token.is_empty() {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let peer = stream.peer_addr().map(|a| a.ip()).ok();
-        if !server_auth(&mut stream, token) {
-            eprintln!("vidaa-su: refused a shell client without a valid token");
-            if let Some(peer) = peer {
-                note_failure(peer);
+        match server_auth(&mut stream, token) {
+            Auth::Ok => {}
+            Auth::Wrong => {
+                eprintln!("vidaa-su: refused a shell client without a valid token");
+                if let Some(peer) = peer {
+                    note_failure(peer);
+                }
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
             }
-            let _ = stream.shutdown(Shutdown::Both);
-            return;
+            Auth::Silent => {
+                eprintln!("vidaa-su: a shell client hung up during the handshake");
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
         }
         if let Some(peer) = peer {
             note_success(peer);
@@ -1806,13 +1832,21 @@ fn handle_cmd(mut stream: TcpStream, shell: &str, token: &[u8]) {
     if !token.is_empty() {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let peer = stream.peer_addr().map(|a| a.ip()).ok();
-        if !server_auth(&mut stream, token) {
-            eprintln!("vidaa-su: refused a command client without a valid token");
-            if let Some(peer) = peer {
-                note_failure(peer);
+        match server_auth(&mut stream, token) {
+            Auth::Ok => {}
+            Auth::Wrong => {
+                eprintln!("vidaa-su: refused a command client without a valid token");
+                if let Some(peer) = peer {
+                    note_failure(peer);
+                }
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
             }
-            let _ = stream.shutdown(Shutdown::Both);
-            return;
+            Auth::Silent => {
+                eprintln!("vidaa-su: a command client hung up during the handshake");
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
         }
         if let Some(peer) = peer {
             note_success(peer);
@@ -2943,7 +2977,7 @@ mod tests {
             let secret = token.clone();
             thread::spawn(move || {
                 if let Ok((mut stream, _)) = listener.accept() {
-                    if server_auth(&mut stream, &secret) {
+                    if server_auth(&mut stream, &secret) == Auth::Ok {
                         let _ = stream.write_all(b"AUTHOK\n");
                     } else {
                         let _ = stream.write_all(b"ERR no token\n");

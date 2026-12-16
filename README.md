@@ -17,7 +17,7 @@ that runs on the same TV.
 ## Features
 
 - **One static binary** - `std` only, cross-compiled to
-  `armv7-unknown-linux-musleabihf`; 592 KB on the TV, nothing to install
+  `armv7-unknown-linux-musleabihf`; 600 KB on the TV, nothing to install
   beside it.
 - **Two lanes** - a plain root shell (2323) and a command lane (2324) whose
   output is exactly what the command printed.
@@ -30,7 +30,9 @@ that runs on the same TV.
   before it gets anything: the daemon sends a fresh nonce and the client
   answers with HMAC-SHA256 over it. The secret never crosses the wire, and
   a captured answer is worth nothing because the nonce is new every time.
-  Five wrong answers and the peer is out for five minutes.
+  Five wrong answers and the peer is out for five minutes - a client that
+  simply hangs up is not a guess and is not counted as one, so a port
+  check can never lock the owner's own host out of its lane.
 - **Raw file transfer** - `PUSH` and `PULL` move bytes with no base64, no
   shell and no echo.  A push lands on a temp file and is renamed over the
   target, so a push that dies half way leaves the old file, not a broken
@@ -70,7 +72,7 @@ else goes on the TV, and nothing else is needed from another project.
 
 ```sh
 ./scripts/build.sh        # target/armv7-unknown-linux-musleabihf/release/vidaa-su
-cargo test                # 33 tests (31 unit + 2 integration)
+cargo test                # 35 tests (33 unit + 2 integration)
 ```
 
 ### 2. Put it on the TV

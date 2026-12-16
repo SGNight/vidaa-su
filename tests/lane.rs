@@ -7,6 +7,7 @@
 //! way the unit tests imagine them.
 
 use std::fs;
+use std::io::Read;
 use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -126,6 +127,71 @@ fn the_lanes_sleep_and_the_knock_wakes_them() {
     let (ok, answer) = client(port, wake_port, &token_path, "ping");
     assert!(ok, "the knock did not wake the lane: {}", answer);
     assert_eq!(answer, "pong", "unexpected answer: {}", answer);
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_client_that_hangs_up_does_not_lock_the_peer_out() {
+    // A port check, a scanner or a probe opens the lane and goes away
+    // without answering the challenge.  That is not a guess: five of
+    // them used to lock the owner's own host out of its own lane.
+    let dir = format!("/tmp/vidaa-su-silent-{}", std::process::id());
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("dir");
+    let token_path = format!("{}/token", dir);
+    fs::write(&token_path, format!("{}\n", TOKEN)).expect("token");
+    let port = free_port();
+    let wake_port = free_port();
+
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_vidaa-su"))
+        .arg("-p")
+        .arg(free_port().to_string())
+        .arg("--cmd-port")
+        .arg(port.to_string())
+        .arg("--listen")
+        .arg("127.0.0.1")
+        .arg("--token-file")
+        .arg(&token_path)
+        .arg("--state-file")
+        .arg(format!("{}/state", dir))
+        .arg("--wake-port")
+        .arg(wake_port.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("daemon");
+
+    let mut up = false;
+    for _ in 0..60 {
+        thread::sleep(Duration::from_millis(100));
+        if is_open(port) {
+            up = true;
+            break;
+        }
+    }
+    assert!(up, "the lane did not come up");
+
+    // Seven connections that never answer: more than the lockout needs.
+    for _ in 0..7 {
+        if let Ok(stream) = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{}", port).parse().expect("addr"),
+            Duration::from_millis(500),
+        ) {
+            let mut challenge = [0u8; 64];
+            let mut handle = &stream;
+            let _ = handle.read(&mut challenge);
+            drop(stream);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // The client with the token still gets in.
+    let (ok, answer) = client(port, wake_port, &token_path, "ping");
+    assert!(ok, "the peer was locked out by silent connections: {}", answer);
+    assert_eq!(answer, "pong");
 
     let _ = daemon.kill();
     let _ = daemon.wait();
