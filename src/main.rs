@@ -56,15 +56,19 @@
 //! No dependencies: std only, so it cross-compiles to a static musl binary
 //! with rustc and the rust-lld linker that ships with the toolchain.
 
+mod crypto;
+
 use std::fs;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -78,7 +82,7 @@ const PATH_ENV: &str = "/usr/local/bin:/usr/local/scripts:/opt/bin:/bin:/usr/bin
 const DEFAULT_PORT: u16 = 2323;
 const DEFAULT_CMD_PORT: u16 = 2324;
 const DEFAULT_SHELL: &str = "/bin/sh";
-const USAGE: &str = "vidaa-su [-p PORT] [-c COMMAND] [--pidfile PATH] [--shell PATH] [--listen ADDR] [--cmd-port PORT] [--allow-any]\n       vidaa-su --host IP <ping|status|apps|exec|execin|pull|push|reboot|launch> [args]";
+const USAGE: &str = "vidaa-su [-p PORT] [-c COMMAND] [--pidfile PATH] [--shell PATH] [--listen ADDR]\n              [--cmd-port PORT] [--allow-any] [--token-file PATH] [--no-auth]\n              [--idle-secs N] [--wake-port N] [--state-file PATH] [--session-secs N]\n       vidaa-su --host IP <ping|status|apps|exec|execin|pull|push|reboot|launch> [args]";
 
 /// Hard cap on concurrent root shells. The TV has little RAM and every
 /// session costs a shell process plus a thread.
@@ -104,6 +108,35 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(120);
 /// The most output a command may print. The TV has about 430 MB free and a
 /// command that prints without limit must not take the whole box with it.
 const MAX_EXEC_OUTPUT: usize = 8 * 1024 * 1024;
+
+/// How long the lanes stay open without a client. Fifteen minutes: long
+/// enough for a session of work, short enough that the root lane is not
+/// there for the rest of the day.
+const DEFAULT_IDLE_SECS: u64 = 900;
+/// The UDP port the wake knock arrives on. The lane sleeps, but this one
+/// port stays open - it accepts a knock and nothing else.
+const DEFAULT_WAKE_PORT: u16 = 2325;
+/// The token file: the secret both ends share. The client proves it knows
+/// it with an HMAC over a fresh nonce, so the secret never crosses the wire.
+const DEFAULT_TOKEN_FILE: &str = "/var/local/root-only/vidaa-su.token";
+/// The state file the firewall reads: "awake" or "asleep". The TV's own
+/// hardening loop opens the ports only while the daemon says it is awake.
+/// It lives outside the root-only directory, because that one is made
+/// immutable and a daemon cannot write into an immutable directory.
+const DEFAULT_STATE_FILE: &str = "/var/local/vidaa-su.state";
+/// The longest a root shell session may live. A session that is left open
+/// by accident does not stay a root shell for the rest of the day.
+const DEFAULT_SESSION_SECS: u64 = 1800;
+/// The context the auth HMAC is computed over.
+const AUTH_CONTEXT: &str = "vidaa-su-v1";
+/// The context the wake knock's HMAC is computed over.
+const WAKE_CONTEXT: &str = "vidaa-su-wake";
+/// How far a wake knock's stamp may be from now. A captured knock is worth
+/// nothing once it is old.
+const WAKE_WINDOW_SECS: u64 = 300;
+/// The firewall chain the wake rule goes into. This is the vendor's own
+/// chain on this firmware, and it ends in DROP.
+const DEFAULT_FW_CHAIN: &str = "FIREWALL_IN_EULAON";
 
 /// Paths the daemon refuses to write, mirroring the repo's never-touch.json:
 /// the OTA lane, the engine's own shell, the read-only system partitions and
@@ -140,6 +173,32 @@ static PUSH_SEQ: AtomicUsize = AtomicUsize::new(0);
 static CMD_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 /// Set by --allow-any: the home-network check on the peers is off.
 static ALLOW_ANY: AtomicBool = AtomicBool::new(false);
+/// The last moment a client did something.
+///
+/// A **monotonic** clock, not the wall clock.  The TV's clock starts at the
+/// epoch and jumps to the real time when the cloud or NTP sets it, and a
+/// wall clock would make the idle timer fire the moment the clock jumps -
+/// which is exactly what happens at every boot.
+static LAST_ACTIVITY: Mutex<Option<Instant>> = Mutex::new(None);
+/// Set while the lanes are open. A wake knock sets it; the idle timer
+/// clears it.
+static AWAKE: AtomicBool = AtomicBool::new(true);
+/// The client's token, read once at startup. Empty when the daemon runs
+/// without one (--no-auth) or when the client finds no token file.
+static CLIENT_TOKEN: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// The port the client knocks on when the lane is asleep.
+static CLIENT_WAKE_PORT: AtomicU16 = AtomicU16::new(DEFAULT_WAKE_PORT);
+/// The failed authentications per peer: how many, and until when. A client
+/// that keeps guessing is put out for a while - without it, four
+/// unauthenticated connections would hold every session slot of the lane
+/// and the lane would stop serving anybody.
+static FAILURES: Mutex<Option<HashMap<IpAddr, (u32, u64)>>> = Mutex::new(None);
+/// The idle window, in seconds. The status line reports it.
+static IDLE_SECS: AtomicU64 = AtomicU64::new(DEFAULT_IDLE_SECS);
+/// How many wrong tokens a peer may spend before it is put out.
+const MAX_FAILURES: u32 = 5;
+/// How long a peer stays out.
+const LOCKOUT_SECS: u64 = 300;
 
 /// The pidfile path, for the signal handler. A handler cannot lock a mutex
 /// safely in general; here the mutex is written once, before the handler is
@@ -202,6 +261,45 @@ fn pid_is_daemon(pid: u32, binary: &str) -> bool {
     }
 }
 
+/// The TV's own netmask, from /proc/net/route.
+///
+/// The mask of the default route is the mask of the LAN the TV joined.
+/// None when the file cannot be read - the caller falls back to the /16.
+fn lan_mask() -> Option<[u8; 4]> {
+    let text = fs::read_to_string("/proc/net/route").ok()?;
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 8 {
+            continue;
+        }
+        // Destination 00000000 is the default route.
+        if fields[1] != "00000000" {
+            continue;
+        }
+        let hex = fields[7];
+        if hex.len() != 8 {
+            return None;
+        }
+        // The mask is little endian in this file.
+        let mut bytes = [0u8; 4];
+        for i in 0..4 {
+            bytes[3 - i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        return Some(bytes);
+    }
+    None
+}
+
+/// Are two addresses in the same subnet?
+fn same_subnet(peer: [u8; 4], local: [u8; 4], mask: [u8; 4]) -> bool {
+    for i in 0..4 {
+        if (peer[i] & mask[i]) != (local[i] & mask[i]) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The daemon is a root lane, so it only serves the TV's own home network.
 /// The firewall rules cannot do that on this firmware: the INPUT policy is
 /// ACCEPT, so a rule that allows the subnet does not stop anybody else.
@@ -222,12 +320,67 @@ fn peer_allowed(stream: &TcpStream) -> bool {
             // The same /16: the TV's home network.
             let p = peer.octets();
             let l = local.octets();
-            p[0] == l[0] && p[1] == l[1]
+            if p[0] != l[0] || p[1] != l[1] {
+                return false;
+            }
+            // And the same subnet, when the TV's own mask says which one
+            // that is: the /16 alone is 65k addresses wide, which is not
+            // "the home network" on a /24.
+            match lan_mask() {
+                Some(mask) => same_subnet(p, l, mask),
+                None => true,
+            }
         }
         (std::net::IpAddr::V6(peer), std::net::IpAddr::V6(local)) => {
             peer.is_loopback() && local.is_loopback()
         }
         _ => false,
+    }
+}
+
+/// Is this peer out of its lane for a while?
+fn peer_locked(peer: IpAddr) -> bool {
+    let mut guard = match FAILURES.lock() {
+        Ok(guard) => guard,
+        Err(_) => return false,
+    };
+    let map = match guard.as_mut() {
+        Some(map) => map,
+        None => return false,
+    };
+    match map.get(&peer) {
+        Some((count, until)) => *count >= MAX_FAILURES && *until > now_secs(),
+        None => false,
+    }
+}
+
+/// Count a failed authentication. Five of them and the peer is out for a
+/// while: the token is 256 bits, so this is not about guessing - it is
+/// about a flood of connections taking the lane's slots.
+fn note_failure(peer: IpAddr) {
+    let mut guard = match FAILURES.lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() > 128 {
+        map.clear();
+    }
+    let entry = map.entry(peer).or_insert((0, 0));
+    entry.0 += 1;
+    if entry.0 >= MAX_FAILURES {
+        entry.1 = now_secs() + LOCKOUT_SECS;
+    }
+}
+
+/// A client that proves it holds the token is back in good standing.
+fn note_success(peer: IpAddr) {
+    let mut guard = match FAILURES.lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    if let Some(map) = guard.as_mut() {
+        map.remove(&peer);
     }
 }
 
@@ -249,9 +402,14 @@ fn normalise(path: &str) -> String {
     out
 }
 
-/// The never-touch rules, in the daemon: a write to one of these paths is
-/// refused. Returns the rule that matched.
-fn refused_write(path: &str) -> Option<&'static str> {
+/// The never-touch rules, in the daemon: a path in this list is refused.
+/// Returns the rule that matched.
+///
+/// The rules cover writes and reads alike.  A read of the raw eMMC or of
+/// the OTA staging area is the same mistake as a write into it: the file
+/// leaves the TV over the network, and neither the block device nor the
+/// OTA lane is the daemon's to hand out.
+fn refused_path(path: &str) -> Option<&'static str> {
     let path = normalise(path);
     for rule in REFUSED_EXACT {
         if path == *rule {
@@ -280,6 +438,13 @@ struct Args {
     host: Option<String>,
     client: Option<Vec<String>>,
     allow_any: bool,
+    token_file: String,
+    no_auth: bool,
+    idle_secs: u64,
+    wake_port: u16,
+    state_file: String,
+    session_secs: u64,
+    fw_chain: String,
 }
 
 impl Default for Args {
@@ -294,6 +459,13 @@ impl Default for Args {
             host: None,
             client: None,
             allow_any: false,
+            token_file: String::new(),
+            no_auth: false,
+            idle_secs: DEFAULT_IDLE_SECS,
+            wake_port: DEFAULT_WAKE_PORT,
+            state_file: DEFAULT_STATE_FILE.to_string(),
+            session_secs: DEFAULT_SESSION_SECS,
+            fw_chain: DEFAULT_FW_CHAIN.to_string(),
         }
     }
 }
@@ -334,6 +506,28 @@ fn parse_args(argv: &[String]) -> Result<Option<Args>, String> {
             "--pidfile" => args.pidfile = Some(value(argv, &mut i, "--pidfile")?),
             "-c" => args.one_shot = Some(value(argv, &mut i, "-c")?),
             "--host" => args.host = Some(value(argv, &mut i, "--host")?),
+            "--token-file" => args.token_file = value(argv, &mut i, "--token-file")?,
+            "--state-file" => args.state_file = value(argv, &mut i, "--state-file")?,
+            "--fw-chain" => args.fw_chain = value(argv, &mut i, "--fw-chain")?,
+            "--no-auth" => args.no_auth = true,
+            "--idle-secs" => {
+                let v = value(argv, &mut i, "--idle-secs")?;
+                args.idle_secs = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("bad idle window: {}", v))?;
+            }
+            "--session-secs" => {
+                let v = value(argv, &mut i, "--session-secs")?;
+                args.session_secs = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("bad session limit: {}", v))?;
+            }
+            "--wake-port" => {
+                let v = value(argv, &mut i, "--wake-port")?;
+                args.wake_port = v
+                    .parse::<u16>()
+                    .map_err(|_| format!("bad wake port: {}", v))?;
+            }
             "-h" | "--help" => return Ok(None),
             other => {
                 // The first bare word is the client command; everything after
@@ -409,26 +603,649 @@ fn write_atomic(path: &str, bytes: &[u8], mode: Option<u32>) -> std::io::Result<
         }
     }
     let seq = PUSH_SEQ.fetch_add(1, Ordering::SeqCst);
-    let temp = parent.join(format!(".alvidaa-push-{}-{}", std::process::id(), seq));
+    // The temp file is created with create_new: a name that already
+    // exists - a symlink planted by somebody else, because /var/local is
+    // world writable - makes the create fail instead of writing through
+    // the link.  The name carries the pid and a counter, so a name that
+    // is taken is simply met with the next one.
+    let mut attempt = 0usize;
+    let mut temp = parent.join(format!(".alvidaa-push-{}-{}", std::process::id(), seq));
+    let mut created = false;
     let written = (|| -> std::io::Result<()> {
-        fs::write(&temp, bytes)?;
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+            {
+                Ok(mut file) => {
+                    file.write_all(bytes)?;
+                    created = true;
+                    break;
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 =>
+                {
+                    attempt += 1;
+                    temp = parent.join(format!(
+                        ".alvidaa-push-{}-{}-{}",
+                        std::process::id(),
+                        seq,
+                        attempt
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         if let Some(bits) = mode {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&temp, fs::Permissions::from_mode(bits))?;
         }
         fs::rename(&temp, target)
     })();
-    if written.is_err() {
+    if written.is_err() && created {
         let _ = fs::remove_file(&temp);
     }
     written
 }
 
+// --- the token, the idle timer and the wake knock -------------------------
+
+/// The seconds since the epoch - the clock the wake stamp is measured in.
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Note that a client did something: the idle timer counts from here.
+fn touch() {
+    if let Ok(mut guard) = LAST_ACTIVITY.lock() {
+        *guard = Some(Instant::now());
+    }
+}
+
+/// How long the lanes have been without a client.
+fn idle_millis() -> u64 {
+    let now = Instant::now();
+    let guard = match LAST_ACTIVITY.lock() {
+        Ok(guard) => guard,
+        Err(_) => return 0,
+    };
+    match *guard {
+        Some(at) => now.saturating_duration_since(at).as_millis() as u64,
+        None => 0,
+    }
+}
+
+/// The TV's own address on the LAN.
+///
+/// There is no address in the process to ask - the lanes bind 0.0.0.0 - so
+/// the answer comes from the kernel: a connected UDP socket takes the
+/// route the packets would take, and its local address is the TV's own.
+fn lan_address() -> Option<std::net::IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:53").ok()?;
+    socket.local_addr().ok().map(|addr| addr.ip())
+}
+
+/// The TV's own network, in CIDR form: the address and the mask of the
+/// default route.
+fn lan_network() -> Option<String> {
+    let address = lan_address()?;
+    let mask = lan_mask()?;
+    let octets = match address {
+        std::net::IpAddr::V4(v4) => v4.octets(),
+        std::net::IpAddr::V6(_) => return None,
+    };
+    let mut network = [0u8; 4];
+    for i in 0..4 {
+        network[i] = octets[i] & mask[i];
+    }
+    Some(format!(
+        "{}.{}.{}.{}/{}",
+        network[0],
+        network[1],
+        network[2],
+        network[3],
+        mask_prefix(mask)
+    ))
+}
+
+/// The number of bits in a mask.
+fn mask_prefix(mask: [u8; 4]) -> u32 {
+    let mut bits = 0;
+    for byte in mask {
+        for i in (0..8).rev() {
+            if byte & (1 << i) != 0 {
+                bits += 1;
+            } else {
+                return bits;
+            }
+        }
+    }
+    bits
+}
+
+/// Make sure one of this daemon's ports is reachable from the TV's
+/// own network.
+///
+/// The TV's firewall chain ends in DROP, so a port with no rule is
+/// unreachable.  The daemon runs as root, so it puts the rule in itself:
+/// the same shape the TV's own hardening loop keeps for the two lanes.  A
+/// missing iptables or a missing chain is not fatal - the lane works
+/// either way, and only the rule would be missing.
+fn ensure_rule(chain: &str, proto: &str, port: u16) {
+    let network = match lan_network() {
+        Some(network) => network,
+        None => {
+            eprintln!("vidaa-su: cannot work out the TV's own network - the {} port may be unreachable", proto);
+            return;
+        }
+    };
+    for binary in ["/usr/local/bin/iptables", "iptables"] {
+        let check = Command::new(binary)
+            .args([
+                "-C",
+                chain,
+                "-p",
+                proto,
+                "-s",
+                &network,
+                "--dport",
+                &port.to_string(),
+                "-j",
+                "ACCEPT",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        match check {
+            Ok(status) if status.success() => return,
+            Ok(_) => {
+                let added = Command::new(binary)
+                    .args([
+                        "-I",
+                        chain,
+                        "1",
+                        "-p",
+                        proto,
+                        "-s",
+                        &network,
+                        "--dport",
+                        &port.to_string(),
+                        "-j",
+                        "ACCEPT",
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                match added {
+                    Ok(status) if status.success() => {
+                        eprintln!(
+                            "vidaa-su: the {} port {} is open to {} in the firewall",
+                            proto, port, network
+                        );
+                        return;
+                    }
+                    Ok(status) => {
+                        eprintln!(
+                            "vidaa-su: cannot open the {} port in the firewall (iptables {})",
+                            proto, status
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        eprintln!("vidaa-su: cannot run iptables: {}", error);
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("vidaa-su: cannot run iptables: {}", error);
+                return;
+            }
+        }
+    }
+}
+
+/// The wake port: it has to be reachable, or the host cannot wake the
+/// lane at all.
+fn ensure_wake_rule(chain: &str, port: u16) {
+    ensure_rule(chain, "udp", port);
+}
+
+/// A lane's own port.  The TV's hardening loop takes the rule away while
+/// the lane sleeps, and the daemon puts it back when it binds - so a
+/// client that knocks and connects right away is never locked out by the
+/// gap between the two.
+fn ensure_lane_rule(chain: &str, port: u16) {
+    ensure_rule(chain, "tcp", port);
+}
+
+/// Read the shared secret. The file holds it as hex; the bytes are the key.
+fn load_token(path: &str) -> Result<Vec<u8>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("cannot read it ({})", e))?;
+    let bytes = crypto::hex_decode(text.trim()).ok_or("it is not a hex string")?;
+    if bytes.len() < 16 {
+        return Err(format!(
+            "it holds {} bytes - 16 or more are needed",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Where the client finds the token. The flag wins, then the user's own
+/// config directory, then the TV's copy for a client that runs on the TV.
+fn client_token_path(explicit: &str) -> Option<String> {
+    if !explicit.is_empty() {
+        return Some(explicit.to_string());
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            let candidate = format!("{}/.config/vidaa-su/token", home);
+            if Path::new(&candidate).exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    if Path::new(DEFAULT_TOKEN_FILE).exists() {
+        return Some(DEFAULT_TOKEN_FILE.to_string());
+    }
+    None
+}
+
+/// The server's half of the handshake: a fresh nonce, and the check of the
+/// client's answer.
+///
+/// The answer is HMAC-SHA256(token, "vidaa-su-v1 <nonce>"), so the secret
+/// never crosses the wire, and a captured answer is worth nothing: the
+/// nonce is fresh for every connection.
+fn server_auth(stream: &mut TcpStream, token: &[u8]) -> bool {
+    let nonce = match crypto::random_bytes(16) {
+        Some(bytes) => bytes,
+        None => {
+            eprintln!("vidaa-su: no entropy source - cannot authenticate a client");
+            return false;
+        }
+    };
+    let challenge = crypto::hex_encode(&nonce);
+    if stream
+        .write_all(format!("CHALLENGE {}\n", challenge).as_bytes())
+        .is_err()
+    {
+        return false;
+    }
+    let _ = stream.flush();
+    let answer = match read_line(stream, 256, Instant::now() + Duration::from_secs(10)) {
+        Ok(line) => line,
+        Err(_) => return false,
+    };
+    let tag = match answer.trim().strip_prefix("AUTH ") {
+        Some(tag) => tag.trim().to_string(),
+        None => return false,
+    };
+    let tag = match crypto::hex_decode(&tag) {
+        Some(bytes) => bytes,
+        None => return false,
+    };
+    let expected =
+        crypto::hmac_sha256(token, format!("{} {}", AUTH_CONTEXT, challenge).as_bytes());
+    if !crypto::constant_time_eq(&tag, &expected) {
+        return false;
+    }
+    stream.write_all(b"AUTHOK\n").is_ok() && stream.flush().is_ok()
+}
+
+/// The client's half of the handshake.
+fn client_auth(stream: &mut TcpStream, token: &[u8]) -> Result<(), String> {
+    // A daemon that does not ask for a token - an old one, or a fake -
+    // must not make the client wait for ever.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let line = read_line(stream, 256, Instant::now() + Duration::from_secs(10))
+        .map_err(|e| format!("no challenge: {}", e))?;
+    let _ = stream.set_read_timeout(None);
+    let challenge = match line.trim().strip_prefix("CHALLENGE ") {
+        Some(value) => value.trim().to_string(),
+        None => return Err("the lane did not ask for a token".to_string()),
+    };
+    let expected =
+        crypto::hmac_sha256(token, format!("{} {}", AUTH_CONTEXT, challenge).as_bytes());
+    let answer = format!("AUTH {}\n", crypto::hex_encode(&expected));
+    stream
+        .write_all(answer.as_bytes())
+        .map_err(|e| format!("cannot send the token answer: {}", e))?;
+    let _ = stream.flush();
+    let verdict = read_line(stream, 64, Instant::now() + Duration::from_secs(10))
+        .map_err(|e| format!("no verdict: {}", e))?;
+    if verdict.trim() == "AUTHOK" {
+        Ok(())
+    } else {
+        Err(format!("the lane refused the token: {}", verdict.trim()))
+    }
+}
+
+/// Knock on the wake port: the lanes are asleep, and this is the one thing
+/// that opens them again.
+///
+/// The knock carries an HMAC over the stamp and the sender's own address,
+/// so it cannot be replayed at another address, and it is worth nothing
+/// once it is old.
+fn wake_knock(host: &str, port: u16, token: &[u8]) -> Result<(), String> {
+    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("cannot open a socket: {}", e))?;
+    socket
+        .connect((host, port))
+        .map_err(|e| format!("cannot reach the wake port {}: {}", port, e))?;
+    let local = socket
+        .local_addr()
+        .map_err(|e| format!("cannot read the local address: {}", e))?
+        .ip()
+        .to_string();
+    let stamp = now_secs();
+    let message = format!("{} {} {}", WAKE_CONTEXT, stamp, local);
+    let mac = crypto::hmac_sha256(token, message.as_bytes());
+    let payload = format!("WAKE {} {} {}\n", stamp, local, crypto::hex_encode(&mac));
+    socket
+        .send(payload.as_bytes())
+        .map_err(|e| format!("cannot send the knock: {}", e))?;
+    Ok(())
+}
+
+/// Check a knock against the token, the stamp and the address it came from.
+fn check_wake(text: &str, token: &[u8], peer: &str) -> Result<(), String> {
+    let rest = text.trim().strip_prefix("WAKE ").ok_or("not a knock")?;
+    let mut parts = rest.splitn(3, ' ');
+    let stamp = parts
+        .next()
+        .unwrap_or("")
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| "no stamp")?;
+    let address = parts.next().unwrap_or("").trim().to_string();
+    let tag = parts.next().unwrap_or("").trim().to_string();
+    let tag = crypto::hex_decode(&tag).ok_or("no tag")?;
+    if address != peer {
+        return Err("the stamp names another address".to_string());
+    }
+    if now_secs().abs_diff(stamp) > WAKE_WINDOW_SECS {
+        return Err("the stamp is too old".to_string());
+    }
+    let message = format!("{} {} {}", WAKE_CONTEXT, stamp, address);
+    let expected = crypto::hmac_sha256(token, message.as_bytes());
+    if !crypto::constant_time_eq(&tag, &expected) {
+        return Err("the tag does not match".to_string());
+    }
+    Ok(())
+}
+
+/// Tell the firewall whether the lanes are open. The TV's own hardening
+/// loop reads this file: while it says asleep, the ports are not even
+/// reachable.
+fn write_state(path: &str, state: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let body = format!("{} {}\n", state, now_secs());
+    if let Err(error) = write_atomic(path, body.as_bytes(), Some(0o600)) {
+        eprintln!("vidaa-su: cannot write the state file {}: {}", path, error);
+    }
+}
+
+/// Which lane a listener serves.
+#[derive(Clone, Copy, PartialEq)]
+enum Lane {
+    Shell,
+    Command,
+}
+
+fn lane_name(lane: Lane) -> &'static str {
+    match lane {
+        Lane::Shell => "shell",
+        Lane::Command => "command",
+    }
+}
+
+/// One lane, and the idle timer that closes it.
+///
+/// The listener is non-blocking, so the loop can look at the clock between
+/// two connections. When the idle window closes the listener is dropped -
+/// and dropping a TcpListener closes the socket, so the port is gone rather
+/// than merely refusing. A knock sets the awake flag again and the lane
+/// re-binds.
+fn lane_loop(
+    lane: Lane,
+    listen: String,
+    port: u16,
+    shell: String,
+    token: Vec<u8>,
+    idle: Duration,
+    session: Duration,
+    state_file: String,
+    chain: String,
+    first: Option<TcpListener>,
+) {
+    let mut listener = first;
+    if let Some(bound) = listener.as_ref() {
+        let _ = bound.set_nonblocking(true);
+    }
+    loop {
+        if !AWAKE.load(Ordering::SeqCst) {
+            // Asleep: the port must not exist.
+            listener = None;
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        if listener.is_none() {
+            match TcpListener::bind((listen.as_str(), port)) {
+                Ok(bound) => {
+                    let _ = bound.set_nonblocking(true);
+                    eprintln!(
+                        "vidaa-su: the {} lane is listening on {}:{}",
+                        lane_name(lane),
+                        listen,
+                        port
+                    );
+                    listener = Some(bound);
+                    // The rule is in place before the state file says the
+                    // lane is awake: the hardening loop reads that file,
+                    // and a client that knocks and connects right away
+                    // must not be locked out by the gap.
+                    ensure_lane_rule(&chain, port);
+                    write_state(&state_file, "awake");
+                }
+                Err(error) => {
+                    eprintln!(
+                        "vidaa-su: cannot bind the {} lane on {}: {}",
+                        lane_name(lane),
+                        port,
+                        error
+                    );
+                    thread::sleep(Duration::from_secs(2));
+                }
+            }
+            continue;
+        }
+        // An open session counts as use: the port stays while somebody
+        // works on it. A session cannot live for ever either - the shell
+        // has its own life limit.
+        let busy = match lane {
+            Lane::Shell => SESSIONS.load(Ordering::SeqCst) > 0,
+            Lane::Command => CMD_SESSIONS.load(Ordering::SeqCst) > 0,
+        };
+        if !busy && idle_millis() >= idle.as_millis() as u64 {
+            eprintln!(
+                "vidaa-su: idle for {} s - the {} lane goes to sleep",
+                idle.as_secs(),
+                lane_name(lane)
+            );
+            AWAKE.store(false, Ordering::SeqCst);
+            listener = None;
+            write_state(&state_file, "asleep");
+            continue;
+        }
+        let accepted = match listener.as_ref().unwrap().accept() {
+            Ok(pair) => Some(pair),
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::WouldBlock {
+                    eprintln!("vidaa-su: accept failed: {}", error);
+                    thread::sleep(ACCEPT_BACKOFF);
+                }
+                None
+            }
+        };
+        match accepted {
+            Some((stream, _)) => {
+                if !peer_allowed(&stream) {
+                    eprintln!(
+                        "vidaa-su: refused a {} client outside the home network",
+                        lane_name(lane)
+                    );
+                    continue;
+                }
+                // A peer that keeps guessing the token does not get to
+                // hold the lane's slots.
+                if let Ok(peer) = stream.peer_addr() {
+                    if peer_locked(peer.ip()) {
+                        eprintln!(
+                            "vidaa-su: refused a {} client from {} - too many wrong tokens",
+                            lane_name(lane),
+                            peer.ip()
+                        );
+                        continue;
+                    }
+                }
+                match lane {
+                    Lane::Shell => {
+                        while SESSIONS.load(Ordering::SeqCst) >= MAX_SESSIONS {
+                            thread::sleep(Duration::from_millis(200));
+                        }
+                        SESSIONS.fetch_add(1, Ordering::SeqCst);
+                        let shell = shell.clone();
+                        let token = token.clone();
+                        let builder = thread::Builder::new().stack_size(SESSION_STACK);
+                        let spawned = builder.spawn(move || {
+                            serve(stream, &shell, &token, session);
+                            SESSIONS.fetch_sub(1, Ordering::SeqCst);
+                        });
+                        if spawned.is_err() {
+                            SESSIONS.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    Lane::Command => {
+                        while CMD_SESSIONS.load(Ordering::SeqCst) >= MAX_CMD_SESSIONS {
+                            thread::sleep(Duration::from_millis(200));
+                        }
+                        CMD_SESSIONS.fetch_add(1, Ordering::SeqCst);
+                        let shell = shell.clone();
+                        let token = token.clone();
+                        let builder = thread::Builder::new().stack_size(SESSION_STACK);
+                        let spawned = builder.spawn(move || {
+                            handle_cmd(stream, &shell, &token);
+                            CMD_SESSIONS.fetch_sub(1, Ordering::SeqCst);
+                        });
+                        if spawned.is_err() {
+                            CMD_SESSIONS.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+            None => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// The wake port: one UDP socket that does one thing - it opens the lanes
+/// again when it hears a knock that carries the token.
+fn wake_loop(
+    listen: String,
+    port: u16,
+    token: Vec<u8>,
+    state_file: String,
+    chain: String,
+) {
+    let socket = match UdpSocket::bind((listen.as_str(), port)) {
+        Ok(socket) => socket,
+        Err(error) => {
+            eprintln!("vidaa-su: cannot bind the wake port {}: {}", port, error);
+            return;
+        }
+    };
+    let _ = socket.set_nonblocking(true);
+    eprintln!(
+        "vidaa-su: the wake knock listens on {}:{} (token only)",
+        listen,
+        port
+    );
+    // The chain is rebuilt at boot; the rule goes in now and is checked
+    // again every five minutes, so a rebuild cannot leave the lane
+    // unreachable.
+    ensure_wake_rule(&chain, port);
+    let mut buffer = [0u8; 512];
+    let mut checks: u32 = 0;
+    loop {
+        match socket.recv_from(&mut buffer) {
+            Ok((count, from)) => {
+                let text = String::from_utf8_lossy(&buffer[..count]).trim().to_string();
+                let peer = from.ip().to_string();
+                match check_wake(&text, &token, &peer) {
+                    Ok(()) => {
+                        // The knock proves the sender holds the token, so a
+                        // peer that was out for guessing is back in.
+                        note_success(from.ip());
+                        touch();
+                        AWAKE.store(true, Ordering::SeqCst);
+                        write_state(&state_file, "awake");
+                        eprintln!("vidaa-su: woken by {}", peer);
+                    }
+                    Err(reason) => {
+                        eprintln!("vidaa-su: refused a wake knock from {}: {}", peer, reason);
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(200));
+                checks += 1;
+                if checks % 1500 == 0 {
+                    ensure_wake_rule(&chain, port);
+                }
+            }
+            Err(_) => thread::sleep(Duration::from_secs(1)),
+        }
+    }
+}
+
 /// One session: the socket becomes the shell's stdin/stdout/stderr.
-fn serve(stream: TcpStream, shell: &str) {
+fn serve(mut stream: TcpStream, shell: &str, token: &[u8], session: Duration) {
     // A prompt or a short command is a small write; send it at once instead
     // of waiting for Nagle to coalesce it.
     let _ = stream.set_nodelay(true);
+
+    // The client proves it holds the token before it gets a shell. Without
+    // a token there is no shell at all: an unauthenticated root shell on the
+    // LAN is the hole this closes.
+    if !token.is_empty() {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let peer = stream.peer_addr().map(|a| a.ip()).ok();
+        if !server_auth(&mut stream, token) {
+            eprintln!("vidaa-su: refused a shell client without a valid token");
+            if let Some(peer) = peer {
+                note_failure(peer);
+            }
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        if let Some(peer) = peer {
+            note_success(peer);
+        }
+        // The client is in. That is the activity the idle timer counts.
+        touch();
+        // The timeout has to go before the socket becomes the shell's own
+        // file descriptor: a read timeout on the shell's stdin would make
+        // the shell see EAGAIN where it expects a line.
+        let _ = stream.set_read_timeout(None);
+    }
 
     let sock: OwnedFd = unsafe { OwnedFd::from_raw_fd(stream.into_raw_fd()) };
     let sock_file = File::from(sock);
@@ -461,7 +1278,28 @@ fn serve(stream: TcpStream, shell: &str) {
     // The child holds its own copies now.
     drop(sock_file);
 
-    let _ = child.wait();
+    // The session has a life limit. A root shell that is left open by
+    // accident must not stay a root shell for the rest of the day, and a
+    // session that is still wanted can simply be opened again.
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if started.elapsed() >= session {
+                    eprintln!(
+                        "vidaa-su: the shell session hit its {} s limit",
+                        session.as_secs()
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 // --- the command lane -----------------------------------------------------
@@ -469,10 +1307,26 @@ fn serve(stream: TcpStream, shell: &str) {
 /// Read one line from the stream, without the newline. A line that is too
 /// long is an error with a message, not a dropped connection: the client
 /// deserves to know why.
-fn read_line(stream: &mut TcpStream, limit: usize) -> Result<String, String> {
+/// The deadline is for the whole line, not for one read: the socket's
+/// own read timeout is per read, so a client that sends one byte every
+/// few minutes would keep the connection - and the session slot it
+/// holds - for ever.
+fn read_line(
+    stream: &mut TcpStream,
+    limit: usize,
+    deadline: Instant,
+) -> Result<String, String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
+        // The read itself is bounded by what is left of the deadline, so
+        // a client that sends nothing cannot sit in the read for ever
+        // either.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("the request took too long".to_string());
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut byte) {
             Ok(0) => return Err("the command lane closed".to_string()),
             Ok(_) => {
@@ -725,6 +1579,30 @@ fn status_payload() -> String {
         }
     ));
     out.push_str(&format!("apps: {}\n", app_list().len()));
+    // Which binary is running: the fallback is the old, unauthenticated
+    // lane, and the owner has to be able to see it.
+    let binary = fs::read("/proc/self/cmdline")
+        .map(|raw| {
+            raw.split(|byte| *byte == 0)
+                .filter(|part| !part.is_empty())
+                .next()
+                .map(|part| String::from_utf8_lossy(part).to_string())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    out.push_str(&format!("binary: {}\n", binary));
+    // The lane's own state: whether the ports are open, and how long the
+    // window is. "asleep" means the root lane is not reachable at all.
+    out.push_str(&format!(
+        "lane: {} (idle window {} s, {} s since the last client)\n",
+        if AWAKE.load(Ordering::SeqCst) {
+            "awake"
+        } else {
+            "asleep"
+        },
+        IDLE_SECS.load(Ordering::SeqCst),
+        idle_millis() / 1000
+    ));
     out
 }
 
@@ -821,10 +1699,31 @@ fn now_millis() -> u128 {
 }
 
 /// Handle one command-lane connection.
-fn handle_cmd(mut stream: TcpStream, shell: &str) {
+fn handle_cmd(mut stream: TcpStream, shell: &str, token: &[u8]) {
     let _ = stream.set_nodelay(true);
+    // The client proves it holds the token before it gets a root command.
+    if !token.is_empty() {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let peer = stream.peer_addr().map(|a| a.ip()).ok();
+        if !server_auth(&mut stream, token) {
+            eprintln!("vidaa-su: refused a command client without a valid token");
+            if let Some(peer) = peer {
+                note_failure(peer);
+            }
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        if let Some(peer) = peer {
+            note_success(peer);
+        }
+        // The client is in. That is the activity the idle timer counts.
+        touch();
+    }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
-    let request = match read_line(&mut stream, 8192) {
+    // The whole request has to arrive inside the deadline: the read
+    // timeout on the socket is per read, so a slow drip would hold the
+    // slot for ever.
+    let request = match read_line(&mut stream, 8192, Instant::now() + Duration::from_secs(300)) {
         Ok(request) => request,
         Err(message) => {
             reply_err(&mut stream, &message);
@@ -879,7 +1778,26 @@ fn handle_cmd(mut stream: TcpStream, shell: &str) {
             let (text, code) = run_capture(shell, &command, Some(&payload));
             reply(&mut stream, code, text.as_bytes());
         }
-        "PULL" => match fs::metadata(&rest) {
+        "PULL" => {
+            // The never-touch rules apply to reads too: the OTA lane,
+            // the raw eMMC and the factory-reset trigger are not the
+            // daemon's to hand out either.
+            if let Some(rule) = refused_path(&rest) {
+                reply_err(
+                    &mut stream,
+                    &format!("refusing to read {} (never-touch rule {})", rest, rule),
+                );
+                return;
+            }
+            match fs::metadata(&rest) {
+            // Only a regular file is served.  A block device reports a
+            // length of zero, so the size limit below would not apply to
+            // it and `PULL /dev/mmcblk0` would read the raw eMMC into
+            // memory until the TV died.
+            Ok(meta) if !meta.file_type().is_file() => reply_err(
+                &mut stream,
+                &format!("{} is not a regular file - the daemon serves files only", rest),
+            ),
             Ok(meta) if meta.len() > MAX_TRANSFER_BYTES => reply_err(
                 &mut stream,
                 &format!(
@@ -894,7 +1812,8 @@ fn handle_cmd(mut stream: TcpStream, shell: &str) {
                 Err(error) => reply_err(&mut stream, &format!("cannot read {}: {}", rest, error)),
             },
             Err(error) => reply_err(&mut stream, &format!("cannot read {}: {}", rest, error)),
-        },
+            }
+        }
         "PUSH" => {
             // PUSH <path> <bytes> [mode=0755]
             let fields: Vec<&str> = rest.rsplitn(2, ' ').collect();
@@ -941,7 +1860,7 @@ fn handle_cmd(mut stream: TcpStream, shell: &str) {
             // The never-touch rules apply here too: a write to the OTA
             // lane, the engine's own shell or a raw partition is a
             // refusal, not a warning.
-            if let Some(rule) = refused_write(&path) {
+            if let Some(rule) = refused_path(&path) {
                 reply_err(
                     &mut stream,
                     &format!("refusing to write {} (never-touch rule {})", path, rule),
@@ -978,42 +1897,9 @@ fn handle_cmd(mut stream: TcpStream, shell: &str) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-fn serve_cmd(listener: TcpListener, shell: &str) {
-    eprintln!(
-        "vidaa-su: command lane on {}",
-        listener.local_addr().map(|a| a.to_string()).unwrap_or_default()
-    );
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                if !peer_allowed(&stream) {
-                    eprintln!("vidaa-su: refused a command client outside the home network");
-                    continue;
-                }
-                // Same discipline as the shell lane: a cap and a small stack.
-                while CMD_SESSIONS.load(Ordering::SeqCst) >= MAX_CMD_SESSIONS {
-                    eprintln!("vidaa-su: command lane is full, waiting");
-                    thread::sleep(Duration::from_millis(200));
-                }
-                CMD_SESSIONS.fetch_add(1, Ordering::SeqCst);
-                let shell = shell.to_string();
-                let builder = thread::Builder::new().stack_size(SESSION_STACK);
-                let spawned = builder.spawn(move || {
-                    handle_cmd(stream, &shell);
-                    CMD_SESSIONS.fetch_sub(1, Ordering::SeqCst);
-                });
-                if spawned.is_err() {
-                    CMD_SESSIONS.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-            Err(_) => thread::sleep(ACCEPT_BACKOFF),
-        }
-    }
-}
-
 // --- the client half ------------------------------------------------------
 
-fn cmd_connect(host: &str, port: u16) -> Result<TcpStream, String> {
+fn raw_connect(host: &str, port: u16) -> Result<TcpStream, String> {
     use std::net::ToSocketAddrs;
     let address = (host, port)
         .to_socket_addrs()
@@ -1022,6 +1908,47 @@ fn cmd_connect(host: &str, port: u16) -> Result<TcpStream, String> {
         .ok_or_else(|| format!("no address for {}", host))?;
     TcpStream::connect_timeout(&address, Duration::from_secs(10))
         .map_err(|e| format!("cannot connect to {}: {}", address, e))
+}
+
+/// Connect to the command lane and prove we hold the token.
+///
+/// When the daemon is asleep the port is not there at all, so a failed
+/// connect is not an error yet: the client knocks on the wake port and
+/// tries again. The knock carries the token's HMAC, so only the host that
+/// holds the token can wake the lane.
+fn cmd_connect(host: &str, port: u16) -> Result<TcpStream, String> {
+    let token = match CLIENT_TOKEN.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => Vec::new(),
+    };
+    match raw_connect(host, port) {
+        Ok(mut stream) => {
+            if !token.is_empty() {
+                client_auth(&mut stream, &token)?;
+            }
+            Ok(stream)
+        }
+        Err(first) => {
+            if token.is_empty() {
+                return Err(first);
+            }
+            let wake_port = CLIENT_WAKE_PORT.load(Ordering::SeqCst);
+            wake_knock(host, wake_port, &token).map_err(|e| {
+                format!("{} (and the wake knock failed: {})", first, e)
+            })?;
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(500));
+                if let Ok(mut stream) = raw_connect(host, port) {
+                    client_auth(&mut stream, &token)?;
+                    return Ok(stream);
+                }
+            }
+            Err(format!(
+                "{} - the lane stayed asleep after the wake knock",
+                first
+            ))
+        }
+    }
 }
 
 /// Read a framed answer: "OK <exit> <bytes>\n" and then exactly <bytes>
@@ -1239,6 +2166,28 @@ fn main() {
 
     // Client mode: --host means "drive that TV", not "run here".
     if let Some(host) = &args.host {
+        // The client needs the token: it is what proves to the daemon that
+        // this host is the one allowed to drive the TV.
+        let token_path = match client_token_path(&args.token_file) {
+            Some(path) => path,
+            None => {
+                eprintln!(
+                    "vidaa-su: no token file - put one at ~/.config/vidaa-su/token or pass --token-file"
+                );
+                std::process::exit(2);
+            }
+        };
+        let token = match load_token(&token_path) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                eprintln!("vidaa-su: cannot use the token file {}: {}", token_path, reason);
+                std::process::exit(2);
+            }
+        };
+        if let Ok(mut guard) = CLIENT_TOKEN.lock() {
+            *guard = token;
+        }
+        CLIENT_WAKE_PORT.store(args.wake_port, Ordering::SeqCst);
         let command = args.client.clone().unwrap_or_default();
         let code = client(host, args.cmd_port, &command);
         std::process::exit(code);
@@ -1286,6 +2235,27 @@ fn main() {
         None => None,
     };
 
+    // The token: the secret the client proves it holds. Without it the
+    // lanes do not open at all - an unauthenticated root shell on the LAN
+    // is the hole this closes.
+    let token: Vec<u8> = if args.no_auth {
+        eprintln!("vidaa-su: WARNING - running without a token (--no-auth)");
+        Vec::new()
+    } else {
+        let path = if args.token_file.is_empty() {
+            DEFAULT_TOKEN_FILE.to_string()
+        } else {
+            args.token_file.clone()
+        };
+        match load_token(&path) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                eprintln!("vidaa-su: cannot use the token file {}: {}", path, reason);
+                std::process::exit(2);
+            }
+        }
+    };
+
     let listener = match TcpListener::bind((args.listen.as_str(), args.port)) {
         Ok(listener) => listener,
         Err(error) => {
@@ -1301,12 +2271,18 @@ fn main() {
         std::process::id(),
         euid().unwrap_or(0)
     );
+    eprintln!(
+        "vidaa-su: the lanes sleep after {} s without a client, the wake knock is on port {}",
+        args.idle_secs, args.wake_port
+    );
 
     // The pidfile is written only now: a daemon that cannot bind must not
     // leave its pid behind, or the health check would believe in a daemon
     // that never started.
     if let Some(path) = &args.pidfile {
-        if let Err(error) = fs::write(path, format!("{}\n", std::process::id())) {
+        // 0600: the pidfile names the root daemon, and nothing else on the
+        // box has any business reading it.
+        if let Err(error) = write_atomic(path, format!("{}\n", std::process::id()).as_bytes(), Some(0o600)) {
             eprintln!("vidaa-su: cannot write pidfile {}: {}", path, error);
             std::process::exit(2);
         }
@@ -1314,49 +2290,62 @@ fn main() {
 
     // The command lane is a second listener: the shell lane stays exactly as
     // it was, and the adb-shaped half never pays for the shell's echo.
-    match TcpListener::bind((args.listen.as_str(), args.cmd_port)) {
-        Ok(cmd_listener) => {
-            let shell = args.shell.clone();
-            thread::spawn(move || serve_cmd(cmd_listener, &shell));
-        }
+    let cmd_listener = match TcpListener::bind((args.listen.as_str(), args.cmd_port)) {
+        Ok(cmd_listener) => Some(cmd_listener),
         Err(error) => {
             eprintln!(
                 "vidaa-su: command lane not available on {}: {}",
                 args.cmd_port, error
             );
+            None
+        }
+    };
+
+    // Both lanes run in their own thread and share one awake flag and one
+    // last-activity clock: the idle timer closes the pair, and the wake
+    // knock opens it again.
+    let idle = Duration::from_secs(args.idle_secs);
+    IDLE_SECS.store(args.idle_secs, Ordering::SeqCst);
+    let session = Duration::from_secs(args.session_secs);
+    let state_file = args.state_file.clone();
+    touch();
+
+    for (lane, port, first) in [
+        (Lane::Shell, args.port, Some(listener)),
+        (Lane::Command, args.cmd_port, cmd_listener),
+    ] {
+        let listen = args.listen.clone();
+        let shell = args.shell.clone();
+        let token = token.clone();
+        let state_file = state_file.clone();
+        let chain = args.fw_chain.clone();
+        let builder = thread::Builder::new().stack_size(SESSION_STACK);
+        let spawned = builder.spawn(move || {
+            lane_loop(lane, listen, port, shell, token, idle, session, state_file, chain, first);
+        });
+        if spawned.is_err() {
+            eprintln!("vidaa-su: cannot start the {} lane thread", lane_name(lane));
+            std::process::exit(2);
         }
     }
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                if !peer_allowed(&stream) {
-                    eprintln!("vidaa-su: refused a shell client outside the home network");
-                    continue;
-                }
-                while SESSIONS.load(Ordering::SeqCst) >= MAX_SESSIONS {
-                    eprintln!("vidaa-su: session limit reached, waiting");
-                    thread::sleep(Duration::from_millis(200));
-                }
-                SESSIONS.fetch_add(1, Ordering::SeqCst);
-                let shell = args.shell.clone();
-                let builder = thread::Builder::new().stack_size(SESSION_STACK);
-                let spawned = builder.spawn(move || {
-                    serve(stream, &shell);
-                    SESSIONS.fetch_sub(1, Ordering::SeqCst);
-                });
-                if spawned.is_err() {
-                    SESSIONS.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-            Err(error) => {
-                // A failed accept usually means we are out of file
-                // descriptors. Back off and try again: giving up would
-                // take the root lane down for good.
-                eprintln!("vidaa-su: accept failed: {}", error);
-                thread::sleep(ACCEPT_BACKOFF);
-            }
-        }
+    // The wake port: the one thing that is always listening.
+    {
+        let listen = args.listen.clone();
+        let token = token.clone();
+        let state_file = state_file.clone();
+        let chain = args.fw_chain.clone();
+        let wake_port = args.wake_port;
+        let builder = thread::Builder::new().stack_size(SESSION_STACK);
+        let _ = builder.spawn(move || {
+            wake_loop(listen, wake_port, token, state_file, chain);
+        });
+    }
+
+    // The daemon's own thread has nothing to do but stay alive: the lanes
+    // are in their own threads and the pidfile is already written.
+    loop {
+        thread::sleep(Duration::from_secs(3600));
     }
 }
 
@@ -1427,7 +2416,7 @@ mod tests {
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         thread::spawn(move || {
             if let Ok((stream, _)) = listener.accept() {
-                handle_cmd(stream, "/bin/sh");
+                handle_cmd(stream, "/bin/sh", &[]);
             }
         });
         let mut stream = match TcpStream::connect(("127.0.0.1", port)) {
@@ -1465,7 +2454,7 @@ mod tests {
         thread::spawn(move || {
             for stream in listener.incoming() {
                 match stream {
-                    Ok(stream) => handle_cmd(stream, "/bin/sh"),
+                    Ok(stream) => handle_cmd(stream, "/bin/sh", &[]),
                     Err(_) => break,
                 }
             }
@@ -1556,22 +2545,110 @@ mod tests {
 
     #[test]
     fn refuses_the_never_touch_paths() {
-        assert_eq!(refused_write("/dev/mmcblk0p41"), Some("/dev/mmcblk*"));
-        assert_eq!(refused_write("/OAD/pkgs/download/pkg.ipk"), Some("/OAD"));
+        assert_eq!(refused_path("/dev/mmcblk0p41"), Some("/dev/mmcblk*"));
+        assert_eq!(refused_path("/OAD/pkgs/download/pkg.ipk"), Some("/OAD"));
         assert_eq!(
-            refused_write("/var/local/alvidaa/../../../OAD/x"),
+            refused_path("/var/local/alvidaa/../../../OAD/x"),
             Some("/OAD")
         );
         assert_eq!(
-            refused_write("/APPS/channelA/hisenseUI/index.html"),
+            refused_path("/APPS/channelA/hisenseUI/index.html"),
             Some("/APPS/channelA/hisenseUI")
         );
         // The launcher's own paths stay writable.
-        assert!(refused_write("/var/local/alvidaa/config.json").is_none());
-        assert!(refused_write(
+        assert!(refused_path("/var/local/alvidaa/config.json").is_none());
+        assert!(refused_path(
             "/APPS/channelA/operation-ui/apps/launcher/js/app.js"
         )
         .is_none());
+    }
+
+    #[test]
+    fn refuses_to_read_the_never_touch_paths() {
+        // The same rules for a read: the raw eMMC and the OTA lane are not
+        // the daemon's to hand out either, and a read of a block device
+        // has no size limit to stop it.
+        assert_eq!(refused_path("/dev/mmcblk0"), Some("/dev/mmcblk*"));
+        assert_eq!(refused_path("/OAD/pkgs/download/pkg.ipk"), Some("/OAD"));
+        assert_eq!(
+            refused_path("/var/local/../../dev/mmcblk0p41"),
+            Some("/dev/mmcblk*")
+        );
+    }
+
+    /// The reply head, as it comes off the wire: an error reply is
+    /// "ERR <message>", which the framed reader above cannot carry.
+    fn raw_head(port: u16, request: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .write_all(format!("{}\n", request).as_bytes())
+            .expect("send");
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    line.push(byte[0]);
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&line).trim().to_string()
+    }
+
+    #[test]
+    fn a_pull_of_a_block_device_is_refused() {
+        // The daemon serves regular files only.  A block device reports a
+        // length of zero, so the size limit would not have stopped it and
+        // the raw eMMC would have been read into memory.
+        let port = match start_lane() {
+            Some(port) => port,
+            None => return,
+        };
+        let head = raw_head(port, "PULL /dev/mmcblk0");
+        assert!(
+            head.starts_with("ERR") && head.contains("never-touch"),
+            "the block device was served: {}",
+            head
+        );
+        let head = raw_head(port, "PULL /tmp");
+        assert!(
+            head.starts_with("ERR") && head.contains("not a regular file"),
+            "a directory was served: {}",
+            head
+        );
+    }
+
+    #[test]
+    fn a_push_does_not_write_through_a_planted_symlink() {
+        // The temp file is created with create_new, so a name that is
+        // already taken - a symlink to somebody else's file - makes the
+        // write fail instead of going through the link.
+        let dir = std::env::temp_dir().join(format!("vidaa-su-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let victim = dir.join("victim");
+        fs::write(&victim, b"untouched").expect("victim");
+        for seq in 0..8usize {
+            let base = format!(".alvidaa-push-{}-{}", std::process::id(), seq);
+            for k in 0..=16usize {
+                let name = if k == 0 {
+                    base.clone()
+                } else {
+                    format!("{}-{}", base, k)
+                };
+                let _ = std::os::unix::fs::symlink(&victim, dir.join(name));
+            }
+        }
+        let target = dir.join("target");
+        let result = write_atomic(&target.to_string_lossy(), b"payload", None);
+        assert!(result.is_err(), "the push wrote through a planted symlink");
+        assert_eq!(fs::read(&victim).expect("victim"), b"untouched");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1663,5 +2740,85 @@ mod tests {
             "a write through a symlinked parent must be refused"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- the token, the idle timer and the wake knock ------------------------
+
+    /// The token the tests share.
+    fn test_token() -> Vec<u8> {
+        crypto::hex_decode("00112233445566778899aabbccddeeff").expect("hex")
+    }
+
+    #[test]
+    fn the_defaults_are_a_quarter_of_an_hour_and_a_closed_lane() {
+        let a = parse_args(&argv(&["vidaa-su"])).unwrap().unwrap();
+        assert_eq!(a.idle_secs, 900);
+        assert_eq!(a.wake_port, 2325);
+        assert_eq!(a.session_secs, 1800);
+        assert!(!a.no_auth);
+        assert!(a.token_file.is_empty());
+    }
+
+    #[test]
+    fn the_token_file_must_be_hex_and_long_enough() {
+        let path = format!("/tmp/vidaa-su-token-{}.txt", std::process::id());
+        fs::write(&path, "not hex\n").expect("write");
+        assert!(load_token(&path).is_err());
+        fs::write(&path, "0011\n").expect("write");
+        assert!(load_token(&path).is_err());
+        fs::write(&path, "00112233445566778899aabbccddeeff\n").expect("write");
+        assert_eq!(load_token(&path).expect("token").len(), 16);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_knock_needs_the_token_the_stamp_and_the_address() {
+        let token = test_token();
+        let stamp = now_secs();
+        let address = "192.168.31.5";
+        let mac = |stamp: u64, address: &str| {
+            let message = format!("{} {} {}", WAKE_CONTEXT, stamp, address);
+            crypto::hex_encode(&crypto::hmac_sha256(&token, message.as_bytes()))
+        };
+        let good = format!("WAKE {} {} {}", stamp, address, mac(stamp, address));
+        assert!(check_wake(&good, &token, address).is_ok());
+        // another token
+        let other = crypto::hex_decode("ffeeddccbbaa99887766554433221100").expect("hex");
+        assert!(check_wake(&good, &other, address).is_err());
+        // another address
+        assert!(check_wake(&good, &token, "192.168.31.6").is_err());
+        // an old stamp
+        let old = stamp - 1000;
+        let stale = format!("WAKE {} {} {}", old, address, mac(old, address));
+        assert!(check_wake(&stale, &token, address).is_err());
+        // rubbish
+        assert!(check_wake("hello", &token, address).is_err());
+    }
+
+    #[test]
+    fn the_handshake_refuses_a_client_without_the_token() {
+        use std::net::TcpListener as Listener;
+        let token = test_token();
+        let wrong = crypto::hex_decode("ffeeddccbbaa99887766554433221100").expect("hex");
+        for (offered, expected) in [(&token, true), (&wrong, false)] {
+            let listener = match Listener::bind("127.0.0.1:0") {
+                Ok(listener) => listener,
+                Err(_) => return,
+            };
+            let port = listener.local_addr().expect("addr").port();
+            let secret = token.clone();
+            thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    if server_auth(&mut stream, &secret) {
+                        let _ = stream.write_all(b"AUTHOK\n");
+                    } else {
+                        let _ = stream.write_all(b"ERR no token\n");
+                    }
+                }
+            });
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let answer = client_auth(&mut stream, offered);
+            assert_eq!(answer.is_ok(), expected, "unexpected verdict: {:?}", answer);
+        }
     }
 }

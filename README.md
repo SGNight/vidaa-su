@@ -17,39 +17,50 @@ that runs on the same TV.
 ## Features
 
 - **One static binary** - `std` only, cross-compiled to
-  `armv7-unknown-linux-musleabihf`; 537 KB on the TV, nothing to install
+  `armv7-unknown-linux-musleabihf`; 592 KB on the TV, nothing to install
   beside it.
 - **Two lanes** - a plain root shell (2323) and a command lane (2324) whose
   output is exactly what the command printed.
+- **The lane sleeps** - after 15 idle minutes the daemon closes both ports:
+  the listener is dropped, so the port is *gone*, not merely refusing. The
+  host knocks on the wake port (2325, UDP) with the token and the lanes open
+  again for another 15 minutes. The rest of the day, the TV has no root
+  lane listening at all.
+- **A token, not a password** - every client proves it holds the secret
+  before it gets anything: the daemon sends a fresh nonce and the client
+  answers with HMAC-SHA256 over it. The secret never crosses the wire, and
+  a captured answer is worth nothing because the nonce is new every time.
+  Five wrong answers and the peer is out for five minutes.
 - **Raw file transfer** - `PUSH` and `PULL` move bytes with no base64, no
   shell and no echo.  A push lands on a temp file and is renamed over the
   target, so a push that dies half way leaves the old file, not a broken
-  one.
+  one.  The temp file is created with `create_new`, so a symlink planted at
+  that name (which `/var/local` allows) is refused, not written through.
 - **LAN-scoped by the daemon** - it serves the TV's own home network and
-  refuses anything else, which iptables cannot do on this firmware.
-- **No password** - this is a root shell on the TV, and the only thing
-  between it and the rest of the household network is the check above.
-  Keep the TV on a network you trust.  To take the lane down, make the
-  binary non-executable (`chmod -x /var/local/vidaa-su`) - the boot
-  supervisor then leaves it alone.  `chmod 755` brings it back.
-- **Never-touch paths** - `PUSH` refuses `/OAD`, the read-only system
-  partitions, the raw eMMC, the factory-reset trigger and the OTA marker. A
-  match is a refusal, never a warning.
+  refuses anything else. The subnet comes from the TV's own mask
+  (`/proc/net/route`), not from a guess: the old /16 rule was 65k
+  addresses wide.
 - **Bounded** - 8 shell sessions, 4 command sessions, 64 MB per transfer, a
-  120 s exec timeout and an 8 MB output cap.
+  120 s exec timeout, an 8 MB output cap, and a 30 minute life limit on a
+  root shell session.
+- **Never-touch paths** - `PUSH` and `PULL` refuse `/OAD`, the read-only
+  system partitions, the raw eMMC, the factory-reset trigger and the OTA
+  marker. A match is a refusal, never a warning. Only regular files are
+  served: a block device reports a length of zero, so the size limit would
+  not have stopped a read of the raw eMMC.
 - **A clean exit** - the pidfile is removed on `SIGTERM`/`SIGINT`, and a
   second daemon refuses to start while the first is alive.
 
 ## Install
 
-The daemon is **one static file and one boot entry**.  Nothing else goes on
-the TV, and nothing else is needed from another project.
+The daemon is **one static file, one token and one boot entry**.  Nothing
+else goes on the TV, and nothing else is needed from another project.
 
 ### 1. Build it
 
 ```sh
 ./scripts/build.sh        # target/armv7-unknown-linux-musleabihf/release/vidaa-su
-cargo test --release      # 17 tests
+cargo test                # 33 tests (31 unit + 2 integration)
 ```
 
 ### 2. Put it on the TV
@@ -65,15 +76,36 @@ The TV has no SSH and no adb.  Two ways in, both already proven on a
   `PUSH` of a running `vidaa-su` (which moves bytes with no shell and no
   echo).
 
-The file has to land at `/var/local/vidaa-su` and be executable:
+The binary, the token and the service script go into a **root-only**
+directory.  `/var/local` itself is world writable, so a file that sits
+directly in it can be replaced by any app on the TV - and the next boot
+would start the replacement as root:
 
 ```sh
-chmod 755 /var/local/vidaa-su
+mkdir -p /var/local/root-only
+chmod 700 /var/local/root-only
+# the binary, the token (0600) and the service script (0755) go here
+chattr +i /var/local/root-only
 ```
 
-The bridge does not carry the exec bit.
+The immutable flag is what stops the directory itself from being renamed
+out of the way; the files inside are protected by the 700 on the parent.
+The pidfile and the state file stay in `/var/local` itself, because a
+daemon cannot write into an immutable directory.
 
-### 3. Launch it at boot
+### 3. The token
+
+One random 32-byte secret, hex, in two places: `/var/local/root-only/vidaa-su.token`
+on the TV (0600) and `~/.config/vidaa-su/token` on the host (0600).  The
+daemon **refuses to start without it** - a root lane that answers everybody
+is the hole this closes.
+
+```sh
+openssl rand -hex 32 > ~/.config/vidaa-su/token
+chmod 600 ~/.config/vidaa-su/token
+```
+
+### 4. Launch it at boot
 
 **From `rc.local`** - copy `scripts/tv-service.sh` to the TV as
 `/var/local/vidaa-su-service.sh` and add one line:
@@ -108,34 +140,41 @@ script that it calls.  The [alvidaa project](https://github.com/SGNight/alvidaa)
 does exactly this; its measured version is under
 `docs/models/55M650ME/V0000.09.09C.P0930/`.
 
-### 4. Check it
+### 5. Check it
 
 ```sh
 vidaa-su --host <tv-ip> status
 ```
 
-`status` prints the daemon's pid, the resolver the TV sees and the apps it
-knows.  A daemon that is not up answers with a **refused** connection, not
-a timeout - the difference tells you whether anything is listening.
+`status` prints the daemon's pid, the resolver the TV sees, the apps it
+knows and the lane's own state:
 
-`dns_filter: present` says the adblocker filter is running on the TV.  It
-looks at the pid in the filter's pidfile and reads that process' command
-line, so a pidfile left over from before a reboot is not mistaken for a
-live resolver.
+```
+lane: awake (idle window 900 s, 3 s since the last client)
+```
 
-### 5. The firewall
+`asleep` means the root lane is not listening at all.  The client knocks
+on the wake port by itself, so the next command wakes it - the host does
+not have to know anything about it.
 
-**None is needed.**  The daemon scopes itself: it serves the TV's own home
-network and refuses every other peer.  On this firmware the INPUT policy
-is `ACCEPT`, so an iptables rule cannot do that - the check is in the
-daemon, and it is the one that counts.
+### 6. The firewall
+
+**The daemon scopes itself** - it serves the TV's own home network and
+refuses every other peer, and it writes a state file (`awake` or
+`asleep`) that the TV's own hardening loop reads: while the lane sleeps,
+the loop closes the ports in the firewall too, so they are not even
+reachable.  The wake port (UDP 2325) stays open, because that is how the
+lane is woken - and it opens nothing without the token.
 
 ## Use
 
 The daemon, on the TV:
 
 ```sh
-vidaa-su -p 2323 --cmd-port 2324 --pidfile /var/local/vidaa-su.pid
+vidaa-su -p 2323 --cmd-port 2324 --pidfile /var/local/vidaa-su.pid \
+  --token-file /var/local/root-only/vidaa-su.token \
+  --state-file /var/local/vidaa-su.state \
+  --idle-secs 900 --wake-port 2325
 ```
 
 The client, on the host:
@@ -149,15 +188,37 @@ vidaa-su --host <ip> launch YouTube
 vidaa-su --host <ip> reboot
 ```
 
+The client finds the token at `~/.config/vidaa-su/token`, or at
+`--token-file`.  When the lane is asleep the client knocks on the wake
+port and waits for it to come up - the command does not have to be repeated.
+
+## Flags
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `-p PORT` | 2323 | the root shell lane |
+| `--cmd-port PORT` | 2324 | the command lane |
+| `--listen ADDR` | 0.0.0.0 | the address to bind |
+| `--allow-any` | off | serve every peer, not only the home network |
+| `--token-file PATH` | `/var/local/root-only/vidaa-su.token` | the shared secret |
+| `--no-auth` | off | run without a token - the old, open lane |
+| `--idle-secs N` | 900 | close the lanes after N idle seconds |
+| `--wake-port PORT` | 2325 | the UDP port the knock arrives on |
+| `--state-file PATH` | `/var/local/vidaa-su.state` | awake/asleep, for the firewall |
+| `--session-secs N` | 1800 | the life limit of a root shell session |
+| `--pidfile PATH` | - | write the pid, remove it on exit |
+| `--shell PATH` | `/bin/sh` | the shell to run |
+
 ## Teardown
 
 ```sh
 kill "$(cat /var/local/vidaa-su.pid)"   # it removes its own pidfile
-rm -f /var/local/vidaa-su
+chattr -i /var/local/root-only
+rm -rf /var/local/root-only
 ```
 
 and drop the boot entry.  Nothing else is left: the daemon writes one
-pidfile and one log.
+pidfile, one state file and one log.
 
 ## Built for
 
