@@ -97,7 +97,7 @@ fn the_lanes_sleep_and_the_knock_wakes_them() {
     // supervisor take the firewall rule away from a lane that is up.
     let state = fs::read_to_string(&state_path).unwrap_or_default();
     assert!(
-        state.starts_with("awake"),
+        state.contains("shell awake") && state.contains("command awake"),
         "the state file does not say awake: {}",
         state
     );
@@ -118,7 +118,7 @@ fn the_lanes_sleep_and_the_knock_wakes_them() {
     assert!(closed, "the lane stayed open after the idle window");
     let state = fs::read_to_string(&state_path).unwrap_or_default();
     assert!(
-        state.starts_with("asleep"),
+        state.contains("command asleep"),
         "the state file does not say asleep: {}",
         state
     );

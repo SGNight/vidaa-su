@@ -131,9 +131,16 @@ const DEFAULT_SESSION_SECS: u64 = 1800;
 const AUTH_CONTEXT: &str = "vidaa-su-v1";
 /// The context the wake knock's HMAC is computed over.
 const WAKE_CONTEXT: &str = "vidaa-su-wake";
-/// How far a wake knock's stamp may be from now. A captured knock is worth
-/// nothing once it is old.
-const WAKE_WINDOW_SECS: u64 = 300;
+/// How long a wake challenge is good for. The client answers it at once,
+/// and a challenge nobody answered is dropped.
+const WAKE_CHALLENGE_SECS: u64 = 30;
+/// How many handshakes may be in flight on one lane at a time.
+///
+/// A session slot is taken only after the handshake succeeds, so a client
+/// that connects and says nothing cannot take a slot away from the owner.
+/// The pending count is what stops that client from flooding the lane
+/// with threads instead.
+const MAX_PENDING: usize = 16;
 /// The firewall chain the wake rule goes into. This is the vendor's own
 /// chain on this firmware, and it ends in DROP.
 const DEFAULT_FW_CHAIN: &str = "FIREWALL_IN_EULAON";
@@ -171,18 +178,27 @@ static SESSIONS: AtomicUsize = AtomicUsize::new(0);
 /// path cannot pick the same name.
 static PUSH_SEQ: AtomicUsize = AtomicUsize::new(0);
 static CMD_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+/// The handshakes in flight, per lane. A session slot is taken only after
+/// the handshake succeeds - a client that hangs up must not be able to
+/// hold the lane's slots away from the owner.
+static PENDING_SHELL: AtomicUsize = AtomicUsize::new(0);
+static PENDING_CMD: AtomicUsize = AtomicUsize::new(0);
 /// Set by --allow-any: the home-network check on the peers is off.
 static ALLOW_ANY: AtomicBool = AtomicBool::new(false);
-/// The last moment a client did something.
+/// The last moment a client did something, per lane.
 ///
 /// A **monotonic** clock, not the wall clock.  The TV's clock starts at the
 /// epoch and jumps to the real time when the cloud or NTP sets it, and a
 /// wall clock would make the idle timer fire the moment the clock jumps -
 /// which is exactly what happens at every boot.
-static LAST_ACTIVITY: Mutex<Option<Instant>> = Mutex::new(None);
-/// Set while the lanes are open. A wake knock sets it; the idle timer
-/// clears it.
-static AWAKE: AtomicBool = AtomicBool::new(true);
+///
+/// The lanes are counted separately: the command lane going idle must not
+/// close a shell lane that is still busy.
+static LANE_ACTIVITY: Mutex<Option<HashMap<&'static str, Instant>>> = Mutex::new(None);
+/// Whether each lane is open. A wake knock sets them; each lane's own
+/// idle timer clears its own.
+static SHELL_AWAKE: AtomicBool = AtomicBool::new(true);
+static CMD_AWAKE: AtomicBool = AtomicBool::new(true);
 /// The client's token, read once at startup. Empty when the daemon runs
 /// without one (--no-auth) or when the client finds no token file.
 static CLIENT_TOKEN: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -282,49 +298,79 @@ fn lan_mask() -> Option<[u8; 4]> {
     mask_from_route_table(&text)
 }
 
+/// An address out of the little endian hex the route table uses.
+fn route_address(hex: &str) -> Option<[u8; 4]> {
+    if hex.len() != 8 {
+        return None;
+    }
+    let mut bytes = [0u8; 4];
+    for i in 0..4 {
+        match u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) {
+            Ok(byte) => bytes[3 - i] = byte,
+            Err(_) => return None,
+        }
+    }
+    Some(bytes)
+}
+
+/// Is this address the network itself, rather than an address in it?
+fn is_network(address: [u8; 4], mask: [u8; 4]) -> bool {
+    for i in 0..4 {
+        if address[i] & !mask[i] != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// The mask, out of the text of /proc/net/route.
+///
+/// The LAN route is the one that points at a network rather than at a
+/// single address: a /32 host route says nothing about the network the
+/// TV is on, and taking its mask would refuse every peer but that one.
 fn mask_from_route_table(text: &str) -> Option<[u8; 4]> {
     let mut default: Option<[u8; 4]> = None;
     let mut lan: Option<[u8; 4]> = None;
+    let mut other: Option<[u8; 4]> = None;
     for line in text.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 8 {
             continue;
         }
-        let hex = fields[7];
-        if hex.len() != 8 {
-            continue;
-        }
-        // The mask is little endian in this file.
-        let mut bytes = [0u8; 4];
-        let mut parsed = true;
-        for i in 0..4 {
-            match u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) {
-                Ok(byte) => bytes[3 - i] = byte,
-                Err(_) => {
-                    parsed = false;
-                    break;
-                }
-            }
-        }
-        if !parsed {
-            continue;
-        }
+        let bytes = match route_address(fields[7]) {
+            Some(bytes) => bytes,
+            None => continue,
+        };
         if fields[1] == "00000000" {
             // Destination 00000000 is the default route.
             if default.is_none() {
                 default = Some(bytes);
             }
-        } else if lan.is_none() && mask_prefix(bytes) > 0 {
-            // A route to a network, with a real mask: that is the LAN.
-            lan = Some(bytes);
+            continue;
+        }
+        let prefix = mask_prefix(bytes);
+        // A /0 says nothing and a /32 is one address: neither is the
+        // LAN's mask.
+        if prefix == 0 || prefix == 32 {
+            continue;
+        }
+        if other.is_none() {
+            other = Some(bytes);
+        }
+        // A route to a network: the destination is the network itself.
+        // The most specific one is the LAN.
+        let destination = route_address(fields[1]);
+        if destination.map(|d| is_network(d, bytes)).unwrap_or(false) {
+            if lan.is_none() || prefix > mask_prefix(lan.unwrap()) {
+                lan = Some(bytes);
+            }
         }
     }
     match default {
         // A default route with a real mask is the LAN's mask.
         Some(mask) if mask_prefix(mask) > 0 => Some(mask),
         // A zero mask says nothing: the LAN route knows the mask.
-        _ => lan,
+        _ => lan.or(other),
     }
 }
 
@@ -472,6 +518,146 @@ fn refused_path(path: &str) -> Option<&'static str> {
     None
 }
 
+/// The first symlink in the path, if there is one.
+///
+/// The never-touch rules are about paths, and a symlink is a path that
+/// points somewhere else: /var/local/link -> /OAD/pkgs is a path into
+/// the OTA lane wearing another name. The link may sit anywhere between
+/// the root and the file, so every component is looked at - not just the
+/// last one.
+fn symlinked_component(path: &str) -> Option<String> {
+    let mut prefix = String::new();
+    for part in normalise(path).split('/') {
+        if part.is_empty() {
+            continue;
+        }
+        let candidate = if prefix.is_empty() {
+            format!("/{}", part)
+        } else {
+            format!("{}/{}", prefix, part)
+        };
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                return Some(candidate);
+            }
+        }
+        prefix = candidate;
+    }
+    None
+}
+
+/// The path as the kernel would resolve it, followed by hand.
+///
+/// The rules are about paths, and a symlink is a path that points
+/// somewhere else. The link is followed even when its target is not
+/// there: /var/local/link -> /OAD/pkgs is a path into the OTA lane
+/// whether or not that file exists today.
+fn resolved_path(path: &str) -> String {
+    let mut current = normalise(path);
+    // A path does not have more links than this in practice, and the
+    // loop stops either way.
+    for _ in 0..8 {
+        let mut prefix = String::new();
+        let mut link: Option<(String, String)> = None;
+        for part in current.split('/') {
+            if part.is_empty() {
+                continue;
+            }
+            let candidate = if prefix.is_empty() {
+                format!("/{}", part)
+            } else {
+                format!("{}/{}", prefix, part)
+            };
+            match fs::symlink_metadata(&candidate) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let target = match fs::read_link(&candidate) {
+                        Ok(target) => target.to_string_lossy().into_owned(),
+                        Err(_) => String::new(),
+                    };
+                    link = Some((candidate, target));
+                    break;
+                }
+                _ => {}
+            }
+            prefix = candidate;
+        }
+        match link {
+            Some((candidate, target)) => {
+                let rest = current
+                    .strip_prefix(&candidate)
+                    .unwrap_or("")
+                    .trim_start_matches('/')
+                    .to_string();
+                let base = if target.starts_with('/') {
+                    target
+                } else {
+                    // A relative link is relative to the directory it is in.
+                    match candidate.rfind('/') {
+                        Some(at) => format!("{}/{}", &candidate[..at], target),
+                        None => target,
+                    }
+                };
+                current = normalise(&if rest.is_empty() {
+                    base
+                } else {
+                    format!("{}/{}", base, rest)
+                });
+            }
+            None => break,
+        }
+    }
+    current
+}
+
+/// The fence for a read: the never-touch rules, on the path as it was
+/// asked for and on the path the kernel resolves it to.
+///
+/// A read through a symlink is allowed - it reads a file, it changes
+/// nothing - but the file it lands on is held to the same rules.
+fn read_refused(path: &str) -> Option<String> {
+    if let Some(rule) = refused_path(path) {
+        return Some(rule.to_string());
+    }
+    // The path the kernel resolves to - and the link is followed even
+    // when its target is not there: the path into the OTA lane is a
+    // path into the OTA lane whether or not the file exists today.
+    let resolved = resolved_path(path);
+    if let Some(rule) = refused_path(&resolved) {
+        return Some(rule.to_string());
+    }
+    None
+}
+
+/// The fence for a write.
+///
+/// The rules are checked twice: on the path as it was written, and on
+/// the path the kernel would really use. A write through a symlink is
+/// refused outright - the link can point anywhere, and the point of the
+/// fence is that the daemon writes where the owner said and nowhere
+/// else.
+fn write_refused(path: &str) -> Option<String> {
+    if let Some(rule) = refused_path(path) {
+        return Some(rule.to_string());
+    }
+    if let Some(link) = symlinked_component(path) {
+        return Some(format!("{} (a symlink)", link));
+    }
+    // The file itself, as the kernel resolves it: a symlink is already
+    // refused above, so this is the real file.
+    let resolved = resolved_path(path);
+    if let Some(rule) = refused_path(&resolved) {
+        return Some(rule.to_string());
+    }
+    // And the directory the write lands in.
+    if let Some(parent) = Path::new(path).parent() {
+        let resolved = resolved_path(&parent.to_string_lossy());
+        if let Some(rule) = refused_path(&resolved) {
+            return Some(rule.to_string());
+        }
+    }
+    None
+}
+
 #[derive(Debug, PartialEq)]
 struct Args {
     port: u16,
@@ -557,15 +743,25 @@ fn parse_args(argv: &[String]) -> Result<Option<Args>, String> {
             "--no-auth" => args.no_auth = true,
             "--idle-secs" => {
                 let v = value(argv, &mut i, "--idle-secs")?;
-                args.idle_secs = v
+                let secs = v
                     .parse::<u64>()
                     .map_err(|_| format!("bad idle window: {}", v))?;
+                // Zero is not "no window": it is a window of nothing, and
+                // the lane would sleep before it ever served anybody.
+                if secs == 0 {
+                    return Err("the idle window must be at least one second".to_string());
+                }
+                args.idle_secs = secs;
             }
             "--session-secs" => {
                 let v = value(argv, &mut i, "--session-secs")?;
-                args.session_secs = v
+                let secs = v
                     .parse::<u64>()
                     .map_err(|_| format!("bad session limit: {}", v))?;
+                if secs == 0 {
+                    return Err("a session must be allowed at least one second".to_string());
+                }
+                args.session_secs = secs;
             }
             "--wake-port" => {
                 let v = value(argv, &mut i, "--wake-port")?;
@@ -639,13 +835,15 @@ fn euid() -> Option<u32> {
 fn write_atomic(path: &str, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
     let target = Path::new(path);
     let parent = target.parent().unwrap_or(Path::new("/"));
-    if let Ok(meta) = fs::symlink_metadata(parent) {
-        if meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is a symlink - refusing to write through it", parent.display()),
-            ));
-        }
+    // Every component of the parent is checked, not only the last one:
+    // the link may sit further up, and /var/local is world writable, so
+    // an app user could aim the root daemon's write at the OTA lane or
+    // the engine's own tree.
+    if let Some(link) = symlinked_component(&parent.to_string_lossy()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is a symlink - refusing to write through it", link),
+        ));
     }
     let seq = PUSH_SEQ.fetch_add(1, Ordering::SeqCst);
     // The temp file is created with create_new: a name that already
@@ -704,23 +902,49 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Note that a client did something: the idle timer counts from here.
-fn touch() {
-    if let Ok(mut guard) = LAST_ACTIVITY.lock() {
-        *guard = Some(Instant::now());
+/// Note that a client did something on this lane: the idle timer counts
+/// from here.
+///
+/// The lanes are counted separately. The command lane going idle must not
+/// close a shell lane that is still busy - one lane's idleness is not
+/// the other's.
+fn touch(lane: Lane) {
+    if let Ok(mut guard) = LANE_ACTIVITY.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.insert(lane.name(), Instant::now());
     }
 }
 
-/// How long the lanes have been without a client.
-fn idle_millis() -> u64 {
+/// How long this lane has been without a client.
+fn idle_millis(lane: Lane) -> u64 {
     let now = Instant::now();
-    let guard = match LAST_ACTIVITY.lock() {
+    let guard = match LANE_ACTIVITY.lock() {
         Ok(guard) => guard,
         Err(_) => return 0,
     };
-    match *guard {
-        Some(at) => now.saturating_duration_since(at).as_millis() as u64,
+    let map = match guard.as_ref() {
+        Some(map) => map,
+        None => return 0,
+    };
+    match map.get(lane.name()) {
+        Some(at) => now.saturating_duration_since(*at).as_millis() as u64,
         None => 0,
+    }
+}
+
+/// Is this lane open?
+fn lane_awake(lane: Lane) -> bool {
+    match lane {
+        Lane::Shell => SHELL_AWAKE.load(Ordering::SeqCst),
+        Lane::Command => CMD_AWAKE.load(Ordering::SeqCst),
+    }
+}
+
+/// Open a lane, or let it go to sleep. The wake knock opens both.
+fn set_lane_awake(lane: Lane, awake: bool) {
+    match lane {
+        Lane::Shell => SHELL_AWAKE.store(awake, Ordering::SeqCst),
+        Lane::Command => CMD_AWAKE.store(awake, Ordering::SeqCst),
     }
 }
 
@@ -913,6 +1137,44 @@ fn ensure_lane_rule(chain: &str, port: u16) {
     ensure_rule(chain, "tcp", port);
 }
 
+/// Take a lane's rule away again: the lane has gone to sleep.
+///
+/// The rule and the listener go together.  A port that is open in the
+/// firewall but has nothing behind it looks like a broken lane, and the
+/// owner would rather see a refusal.
+fn drop_lane_rule(chain: &str, port: u16) {
+    for binary in ["/usr/local/bin/iptables", "iptables"] {
+        let listing = Command::new(binary)
+            .args(["-S", chain])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+        let listing = match listing {
+            Ok(listing) if listing.status.success() => listing,
+            _ => return,
+        };
+        let text = String::from_utf8_lossy(&listing.stdout).to_string();
+        for line in text.lines() {
+            if !line.contains(&format!("--dport {} ", port)) {
+                continue;
+            }
+            if !line.contains("-p tcp") || !line.contains("-j ACCEPT") {
+                continue;
+            }
+            let mut args: Vec<String> = line.split_whitespace().map(|part| part.to_string()).collect();
+            if args.len() < 2 || args[0] != "-A" {
+                continue;
+            }
+            args[0] = "-D".to_string();
+            let _ = Command::new(binary)
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 /// Read the shared secret. The file holds it as hex; the bytes are the key.
 fn load_token(path: &str) -> Result<Vec<u8>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("cannot read it ({})", e))?;
@@ -1040,49 +1302,86 @@ fn client_auth(stream: &mut TcpStream, token: &[u8]) -> Result<(), String> {
 /// Knock on the wake port: the lanes are asleep, and this is the one thing
 /// that opens them again.
 ///
-/// The knock carries an HMAC over the stamp and the sender's own address,
-/// so it cannot be replayed at another address, and it is worth nothing
-/// once it is old.
+/// The knock is a challenge and an answer: the daemon hands out a fresh
+/// nonce, and the answer is the token's HMAC over it.  Nothing about the
+/// wall clock is involved, so a TV whose clock has not been set yet still
+/// takes a knock - and the answer is worth nothing twice, because the
+/// nonce is dropped the moment it is answered.
 fn wake_knock(host: &str, port: u16, token: &[u8]) -> Result<(), String> {
     let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("cannot open a socket: {}", e))?;
     socket
         .connect((host, port))
         .map_err(|e| format!("cannot reach the wake port {}: {}", port, e))?;
-    let local = socket
-        .local_addr()
-        .map_err(|e| format!("cannot read the local address: {}", e))?
-        .ip()
-        .to_string();
-    let stamp = now_secs();
-    let message = format!("{} {} {}", WAKE_CONTEXT, stamp, local);
+    let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
+    socket
+        .send(b"WAKE-REQ\n")
+        .map_err(|e| format!("cannot send the knock: {}", e))?;
+    let mut buffer = [0u8; 512];
+    let count = socket
+        .recv(&mut buffer)
+        .map_err(|e| format!("the wake port did not answer: {}", e))?;
+    let text = String::from_utf8_lossy(&buffer[..count]).trim().to_string();
+    let nonce = text
+        .strip_prefix("WAKE-NONCE ")
+        .map(|value| value.trim().to_string())
+        .ok_or("the wake port did not hand out a challenge")?;
+    let message = format!("{} {}", WAKE_CONTEXT, nonce);
     let mac = crypto::hmac_sha256(token, message.as_bytes());
-    let payload = format!("WAKE {} {} {}\n", stamp, local, crypto::hex_encode(&mac));
+    let payload = format!("WAKE {} {}\n", nonce, crypto::hex_encode(&mac));
     socket
         .send(payload.as_bytes())
-        .map_err(|e| format!("cannot send the knock: {}", e))?;
-    Ok(())
+        .map_err(|e| format!("cannot send the answer: {}", e))?;
+    // The daemon says whether it took the answer.
+    let count = socket
+        .recv(&mut buffer)
+        .map_err(|e| format!("the wake port did not answer: {}", e))?;
+    let text = String::from_utf8_lossy(&buffer[..count]).trim().to_string();
+    if text.starts_with("WAKE-OK") {
+        Ok(())
+    } else {
+        Err(format!("the lane refused the knock: {}", text))
+    }
 }
 
-/// Check a knock against the token, the stamp and the address it came from.
-fn check_wake(text: &str, token: &[u8], peer: &str) -> Result<(), String> {
+/// Check a wake answer against the challenge it answers.
+///
+/// The challenge is the daemon's own, fresh for every knock, and it is
+/// dropped the moment it is answered.  A captured answer is worth nothing
+/// the second time, and a captured knock cannot be replayed at all.
+///
+/// There is no timestamp in here, and that is the point: the TV's clock
+/// starts at the epoch and is set by the cloud minutes after the boot, so
+/// a knock that carried a stamp would be refused for ever.
+fn check_wake(
+    text: &str,
+    token: &[u8],
+    peer: IpAddr,
+    challenges: &mut HashMap<[u8; 16], (IpAddr, Instant)>,
+) -> Result<(), String> {
     let rest = text.trim().strip_prefix("WAKE ").ok_or("not a knock")?;
-    let mut parts = rest.splitn(3, ' ');
-    let stamp = parts
-        .next()
-        .unwrap_or("")
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| "no stamp")?;
-    let address = parts.next().unwrap_or("").trim().to_string();
+    let mut parts = rest.splitn(2, ' ');
+    let nonce_hex = parts.next().unwrap_or("").trim().to_string();
     let tag = parts.next().unwrap_or("").trim().to_string();
     let tag = crypto::hex_decode(&tag).ok_or("no tag")?;
-    if address != peer {
-        return Err("the stamp names another address".to_string());
+    let nonce = crypto::hex_decode(&nonce_hex).ok_or("no challenge")?;
+    if nonce.len() != 16 {
+        return Err("no challenge".to_string());
     }
-    if now_secs().abs_diff(stamp) > WAKE_WINDOW_SECS {
-        return Err("the stamp is too old".to_string());
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&nonce);
+    // The challenge is taken out first: it is good for one answer only,
+    // and a wrong answer burns it just the same.
+    let (owner, at) = match challenges.remove(&key) {
+        Some(entry) => entry,
+        None => return Err("no such challenge".to_string()),
+    };
+    if owner != peer {
+        return Err("the challenge names another address".to_string());
     }
-    let message = format!("{} {} {}", WAKE_CONTEXT, stamp, address);
+    if at.elapsed() > Duration::from_secs(WAKE_CHALLENGE_SECS) {
+        return Err("the challenge is too old".to_string());
+    }
+    let message = format!("{} {}", WAKE_CONTEXT, nonce_hex);
     let expected = crypto::hmac_sha256(token, message.as_bytes());
     if !crypto::constant_time_eq(&tag, &expected) {
         return Err("the tag does not match".to_string());
@@ -1090,14 +1389,23 @@ fn check_wake(text: &str, token: &[u8], peer: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Tell the firewall whether the lanes are open. The TV's own hardening
-/// loop reads this file: while it says asleep, the ports are not even
+/// Tell the firewall what each lane is doing. The TV's own hardening
+/// loop reads this file: while a lane says asleep, its port is not even
 /// reachable.
-fn write_state(path: &str, state: &str) {
+///
+/// One line per lane. The lanes sleep on their own, and a lane that is
+/// busy keeps its port open even when the other one has gone to sleep.
+fn write_state(path: &str) {
     if path.is_empty() {
         return;
     }
-    let body = format!("{} {}\n", state, now_secs());
+    let body = format!(
+        "shell {} {}\ncommand {} {}\n",
+        if lane_awake(Lane::Shell) { "awake" } else { "asleep" },
+        now_secs(),
+        if lane_awake(Lane::Command) { "awake" } else { "asleep" },
+        now_secs()
+    );
     if let Err(error) = write_atomic(path, body.as_bytes(), Some(0o600)) {
         eprintln!("vidaa-su: cannot write the state file {}: {}", path, error);
     }
@@ -1114,6 +1422,13 @@ fn lane_name(lane: Lane) -> &'static str {
     match lane {
         Lane::Shell => "shell",
         Lane::Command => "command",
+    }
+}
+
+impl Lane {
+    /// The lane's name, as the state file and the logs spell it.
+    fn name(&self) -> &'static str {
+        lane_name(*self)
     }
 }
 
@@ -1137,6 +1452,9 @@ fn lane_loop(
     first: Option<TcpListener>,
 ) {
     let mut listener = first;
+    // The lane owns its idle clock: it starts counting now, and the
+    // window runs from the last client that used *this* lane.
+    touch(lane);
     if let Some(bound) = listener.as_ref() {
         let _ = bound.set_nonblocking(true);
     }
@@ -1147,12 +1465,16 @@ fn lane_loop(
         // the state file, and a stale "asleep" in it would make the
         // loop take the rule away from a lane that is open.
         ensure_lane_rule(&chain, port);
-        write_state(&state_file, "awake");
+        write_state(&state_file);
     }
     loop {
-        if !AWAKE.load(Ordering::SeqCst) {
-            // Asleep: the port must not exist.
-            listener = None;
+        if !lane_awake(lane) {
+            // Asleep: the port must not exist, and the rule goes with
+            // it.  Only this lane sleeps - the other one keeps serving,
+            // because one lane's idleness is not the other's.
+            if listener.take().is_some() {
+                drop_lane_rule(&chain, port);
+            }
             thread::sleep(Duration::from_millis(200));
             continue;
         }
@@ -1172,7 +1494,7 @@ fn lane_loop(
                     // and a client that knocks and connects right away
                     // must not be locked out by the gap.
                     ensure_lane_rule(&chain, port);
-                    write_state(&state_file, "awake");
+                    write_state(&state_file);
                 }
                 Err(error) => {
                     eprintln!(
@@ -1193,15 +1515,18 @@ fn lane_loop(
             Lane::Shell => SESSIONS.load(Ordering::SeqCst) > 0,
             Lane::Command => CMD_SESSIONS.load(Ordering::SeqCst) > 0,
         };
-        if !busy && idle_millis() >= idle.as_millis() as u64 {
+        if !busy && idle_millis(lane) >= idle.as_millis() as u64 {
             eprintln!(
                 "vidaa-su: idle for {} s - the {} lane goes to sleep",
                 idle.as_secs(),
                 lane_name(lane)
             );
-            AWAKE.store(false, Ordering::SeqCst);
+            set_lane_awake(lane, false);
             listener = None;
-            write_state(&state_file, "asleep");
+            // The rule goes before the state says asleep: the firewall
+            // must not keep a port open that has nothing behind it.
+            drop_lane_rule(&chain, port);
+            write_state(&state_file);
             continue;
         }
         let accepted = match listener.as_ref().unwrap().accept() {
@@ -1235,39 +1560,56 @@ fn lane_loop(
                         continue;
                     }
                 }
-                match lane {
-                    Lane::Shell => {
-                        while SESSIONS.load(Ordering::SeqCst) >= MAX_SESSIONS {
-                            thread::sleep(Duration::from_millis(200));
+                // The handshake happens BEFORE the session slot is
+                // taken.  A client that connects and says nothing must
+                // not be able to hold the lane's slots away from the
+                // owner - four such connections used to lock the owner
+                // out of its own command lane.
+                let pending = match lane {
+                    Lane::Shell => &PENDING_SHELL,
+                    Lane::Command => &PENDING_CMD,
+                };
+                if pending.load(Ordering::SeqCst) >= MAX_PENDING {
+                    eprintln!(
+                        "vidaa-su: too many handshakes on the {} lane - refusing a client",
+                        lane_name(lane)
+                    );
+                    continue;
+                }
+                pending.fetch_add(1, Ordering::SeqCst);
+                let shell = shell.clone();
+                let token = token.clone();
+                let builder = thread::Builder::new().stack_size(SESSION_STACK);
+                let spawned = builder.spawn(move || {
+                    let mut stream = stream;
+                    if handshake(&mut stream, &token, lane) != Auth::Ok {
+                        pending.fetch_sub(1, Ordering::SeqCst);
+                        return;
+                    }
+                    // The slot is taken now, with a client that has
+                    // proved that it holds the token.
+                    match lane {
+                        Lane::Shell => {
+                            while SESSIONS.load(Ordering::SeqCst) >= MAX_SESSIONS {
+                                thread::sleep(Duration::from_millis(200));
+                            }
+                            SESSIONS.fetch_add(1, Ordering::SeqCst);
+                            serve(stream, &shell, session);
+                            SESSIONS.fetch_sub(1, Ordering::SeqCst);
                         }
-                        SESSIONS.fetch_add(1, Ordering::SeqCst);
-                        let shell = shell.clone();
-                        let token = token.clone();
-                        let builder = thread::Builder::new().stack_size(SESSION_STACK);
-                        let spawned = builder.spawn(move || {
-                            serve(stream, &shell, &token, session);
-                            SESSIONS.fetch_sub(1, Ordering::SeqCst);
-                        });
-                        if spawned.is_err() {
-                            SESSIONS.fetch_sub(1, Ordering::SeqCst);
+                        Lane::Command => {
+                            while CMD_SESSIONS.load(Ordering::SeqCst) >= MAX_CMD_SESSIONS {
+                                thread::sleep(Duration::from_millis(200));
+                            }
+                            CMD_SESSIONS.fetch_add(1, Ordering::SeqCst);
+                            handle_cmd(stream, &shell);
+                            CMD_SESSIONS.fetch_sub(1, Ordering::SeqCst);
                         }
                     }
-                    Lane::Command => {
-                        while CMD_SESSIONS.load(Ordering::SeqCst) >= MAX_CMD_SESSIONS {
-                            thread::sleep(Duration::from_millis(200));
-                        }
-                        CMD_SESSIONS.fetch_add(1, Ordering::SeqCst);
-                        let shell = shell.clone();
-                        let token = token.clone();
-                        let builder = thread::Builder::new().stack_size(SESSION_STACK);
-                        let spawned = builder.spawn(move || {
-                            handle_cmd(stream, &shell, &token);
-                            CMD_SESSIONS.fetch_sub(1, Ordering::SeqCst);
-                        });
-                        if spawned.is_err() {
-                            CMD_SESSIONS.fetch_sub(1, Ordering::SeqCst);
-                        }
-                    }
+                    pending.fetch_sub(1, Ordering::SeqCst);
+                });
+                if spawned.is_err() {
+                    pending.fetch_sub(1, Ordering::SeqCst);
                 }
             }
             None => thread::sleep(Duration::from_millis(100)),
@@ -1283,6 +1625,7 @@ fn wake_loop(
     token: Vec<u8>,
     state_file: String,
     chain: String,
+    lanes: Vec<(Lane, u16)>,
 ) {
     let socket = match UdpSocket::bind((listen.as_str(), port)) {
         Ok(socket) => socket,
@@ -1298,36 +1641,80 @@ fn wake_loop(
         port
     );
     // The chain is rebuilt at boot; the rule goes in now and is checked
-    // again every five minutes, so a rebuild cannot leave the lane
+    // again every few seconds, so a rebuild cannot leave the lane
     // unreachable.
     ensure_wake_rule(&chain, port);
     let mut buffer = [0u8; 512];
     let mut checks: u32 = 0;
+    // The challenges that are out there, and the address each one was
+    // handed to. A challenge is good for one answer only.
+    let mut challenges: HashMap<[u8; 16], (IpAddr, Instant)> = HashMap::new();
     loop {
         match socket.recv_from(&mut buffer) {
             Ok((count, from)) => {
                 let text = String::from_utf8_lossy(&buffer[..count]).trim().to_string();
-                let peer = from.ip().to_string();
-                match check_wake(&text, &token, &peer) {
+                // The challenges nobody answered are dropped.
+                challenges.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(WAKE_CHALLENGE_SECS));
+                if text.starts_with("WAKE-REQ") {
+                    // A fresh challenge for this address.
+                    let nonce = match crypto::random_bytes(16) {
+                        Some(bytes) => bytes,
+                        None => continue,
+                    };
+                    let mut key = [0u8; 16];
+                    key.copy_from_slice(&nonce);
+                    challenges.insert(key, (from.ip(), Instant::now()));
+                    let reply = format!("WAKE-NONCE {}\n", crypto::hex_encode(&nonce));
+                    let _ = socket.send_to(reply.as_bytes(), from);
+                    continue;
+                }
+                let rest = match text.strip_prefix("WAKE ") {
+                    Some(rest) => rest,
+                    None => {
+                        eprintln!("vidaa-su: refused a wake knock from {}: not a knock", from.ip());
+                        continue;
+                    }
+                };
+                match check_wake(&text, &token, from.ip(), &mut challenges) {
                     Ok(()) => {
-                        // The knock proves the sender holds the token, so a
+                        // The answer proves the sender holds the token, so a
                         // peer that was out for guessing is back in.
                         note_success(from.ip());
-                        touch();
-                        AWAKE.store(true, Ordering::SeqCst);
-                        write_state(&state_file, "awake");
-                        eprintln!("vidaa-su: woken by {}", peer);
+                        // Both lanes open again. The rule goes back before
+                        // the state says awake: the client that knocked
+                        // connects right away, and it must not be locked
+                        // out by the gap.
+                        for (lane, lane_port) in &lanes {
+                            set_lane_awake(*lane, true);
+                            touch(*lane);
+                            ensure_lane_rule(&chain, *lane_port);
+                        }
+                        write_state(&state_file);
+                        let _ = socket.send_to(b"WAKE-OK\n", from);
+                        eprintln!("vidaa-su: woken by {}", from.ip());
                     }
                     Err(reason) => {
-                        eprintln!("vidaa-su: refused a wake knock from {}: {}", peer, reason);
+                        let _ = socket.send_to(format!("WAKE-ERR {}\n", reason).as_bytes(), from);
+                        eprintln!("vidaa-su: refused a wake knock from {}: {}", from.ip(), reason);
                     }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(200));
                 checks += 1;
-                if checks % 1500 == 0 {
+                if checks % 75 == 0 {
+                    // The chain is rebuilt at boot, and the TV's own
+                    // hardening loop touches the rules too. The daemon
+                    // keeps its own rules in shape: the lanes that are
+                    // awake keep theirs, the lanes that sleep lose them.
                     ensure_wake_rule(&chain, port);
+                    for (lane, lane_port) in &lanes {
+                        if lane_awake(*lane) {
+                            ensure_lane_rule(&chain, *lane_port);
+                        } else {
+                            drop_lane_rule(&chain, *lane_port);
+                        }
+                    }
                 }
             }
             Err(_) => thread::sleep(Duration::from_secs(1)),
@@ -1336,43 +1723,56 @@ fn wake_loop(
 }
 
 /// One session: the socket becomes the shell's stdin/stdout/stderr.
-fn serve(mut stream: TcpStream, shell: &str, token: &[u8], session: Duration) {
+/// The handshake, before the lane hands out a session.
+///
+/// The session slot is taken only after this succeeds.  A client that
+/// connects and says nothing is not a guess and does not get to hold the
+/// lane's slots - four of those used to lock the owner out of its own
+/// command lane.
+fn handshake(stream: &mut TcpStream, token: &[u8], lane: Lane) -> Auth {
+    if token.is_empty() {
+        touch(lane);
+        return Auth::Ok;
+    }
+    let peer = stream.peer_addr().map(|a| a.ip()).ok();
+    match server_auth(stream, token) {
+        Auth::Ok => {
+            if let Some(peer) = peer {
+                note_success(peer);
+            }
+            // The client is in. That is the activity the idle timer counts.
+            touch(lane);
+            Auth::Ok
+        }
+        Auth::Wrong => {
+            eprintln!(
+                "vidaa-su: refused a {} client without a valid token",
+                lane_name(lane)
+            );
+            if let Some(peer) = peer {
+                note_failure(peer);
+            }
+            Auth::Wrong
+        }
+        Auth::Silent => {
+            eprintln!(
+                "vidaa-su: a {} client hung up during the handshake",
+                lane_name(lane)
+            );
+            Auth::Silent
+        }
+    }
+}
+
+/// One session: the socket becomes the shell's stdin/stdout/stderr.
+fn serve(stream: TcpStream, shell: &str, session: Duration) {
     // A prompt or a short command is a small write; send it at once instead
     // of waiting for Nagle to coalesce it.
     let _ = stream.set_nodelay(true);
-
-    // The client proves it holds the token before it gets a shell. Without
-    // a token there is no shell at all: an unauthenticated root shell on the
-    // LAN is the hole this closes.
-    if !token.is_empty() {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let peer = stream.peer_addr().map(|a| a.ip()).ok();
-        match server_auth(&mut stream, token) {
-            Auth::Ok => {}
-            Auth::Wrong => {
-                eprintln!("vidaa-su: refused a shell client without a valid token");
-                if let Some(peer) = peer {
-                    note_failure(peer);
-                }
-                let _ = stream.shutdown(Shutdown::Both);
-                return;
-            }
-            Auth::Silent => {
-                eprintln!("vidaa-su: a shell client hung up during the handshake");
-                let _ = stream.shutdown(Shutdown::Both);
-                return;
-            }
-        }
-        if let Some(peer) = peer {
-            note_success(peer);
-        }
-        // The client is in. That is the activity the idle timer counts.
-        touch();
-        // The timeout has to go before the socket becomes the shell's own
-        // file descriptor: a read timeout on the shell's stdin would make
-        // the shell see EAGAIN where it expects a line.
-        let _ = stream.set_read_timeout(None);
-    }
+    // The timeout has to go before the socket becomes the shell's own
+    // file descriptor: a read timeout on the shell's stdin would make
+    // the shell see EAGAIN where it expects a line.
+    let _ = stream.set_read_timeout(None);
 
     let sock: OwnedFd = unsafe { OwnedFd::from_raw_fd(stream.into_raw_fd()) };
     let sock_file = File::from(sock);
@@ -1471,6 +1871,33 @@ fn read_line(
         }
     }
     Ok(String::from_utf8_lossy(&line).trim().to_string())
+}
+
+/// Read exactly <len> bytes, with a deadline for the whole payload.
+///
+/// The socket's own read timeout is per read, so a client that sends one
+/// byte at a time would hold the lane's slot for ever. The deadline is
+/// for the payload as a whole.
+fn read_exact_until(
+    stream: &mut TcpStream,
+    len: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    let mut buffer = vec![0u8; len];
+    let mut filled = 0usize;
+    while filled < len {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("the payload took too long".to_string());
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut buffer[filled..]) {
+            Ok(0) => return Err("the payload ended early".to_string()),
+            Ok(count) => filled += count,
+            Err(error) => return Err(format!("cannot read the payload: {}", error)),
+        }
+    }
+    Ok(buffer)
 }
 
 fn reply(stream: &mut TcpStream, exit: i32, payload: &[u8]) {
@@ -1721,14 +2148,15 @@ fn status_payload() -> String {
     // The lane's own state: whether the ports are open, and how long the
     // window is. "asleep" means the root lane is not reachable at all.
     out.push_str(&format!(
-        "lane: {} (idle window {} s, {} s since the last client)\n",
-        if AWAKE.load(Ordering::SeqCst) {
-            "awake"
-        } else {
-            "asleep"
-        },
+        "shell lane: {} (idle window {} s, {} s since the last client)\n",
+        if lane_awake(Lane::Shell) { "awake" } else { "asleep" },
         IDLE_SECS.load(Ordering::SeqCst),
-        idle_millis() / 1000
+        idle_millis(Lane::Shell) / 1000
+    ));
+    out.push_str(&format!(
+        "command lane: {} ({} s since the last client)\n",
+        if lane_awake(Lane::Command) { "awake" } else { "asleep" },
+        idle_millis(Lane::Command) / 1000
     ));
     out
 }
@@ -1792,7 +2220,18 @@ fn launch_app(name: &str) -> (String, i32) {
         }
     }
     let _ = fs::remove_file(LAUNCH_ACK);
-    if let Err(error) = fs::write(LAUNCH_REQUEST, request.as_bytes()) {
+    // The request path is held to the same fence as any other write:
+    // the never-touch rules, and no write through a symlink.
+    if let Some(rule) = write_refused(LAUNCH_REQUEST) {
+        return (
+            format!(
+                "refusing to write {} (never-touch rule {})\n",
+                LAUNCH_REQUEST, rule
+            ),
+            1,
+        );
+    }
+    if let Err(error) = write_atomic(LAUNCH_REQUEST, request.as_bytes(), Some(0o644)) {
         return (format!("cannot write {}: {}\n", LAUNCH_REQUEST, error), 1);
     }
     // The home component polls; give it a few seconds to answer. The wait
@@ -1826,34 +2265,10 @@ fn now_millis() -> u128 {
 }
 
 /// Handle one command-lane connection.
-fn handle_cmd(mut stream: TcpStream, shell: &str, token: &[u8]) {
+fn handle_cmd(mut stream: TcpStream, shell: &str) {
     let _ = stream.set_nodelay(true);
-    // The client proves it holds the token before it gets a root command.
-    if !token.is_empty() {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let peer = stream.peer_addr().map(|a| a.ip()).ok();
-        match server_auth(&mut stream, token) {
-            Auth::Ok => {}
-            Auth::Wrong => {
-                eprintln!("vidaa-su: refused a command client without a valid token");
-                if let Some(peer) = peer {
-                    note_failure(peer);
-                }
-                let _ = stream.shutdown(Shutdown::Both);
-                return;
-            }
-            Auth::Silent => {
-                eprintln!("vidaa-su: a command client hung up during the handshake");
-                let _ = stream.shutdown(Shutdown::Both);
-                return;
-            }
-        }
-        if let Some(peer) = peer {
-            note_success(peer);
-        }
-        // The client is in. That is the activity the idle timer counts.
-        touch();
-    }
+    // The client has already proved that it holds the token: the
+    // handshake happened before the lane handed out this session.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
     // The whole request has to arrive inside the deadline: the read
     // timeout on the socket is per read, so a slow drip would hold the
@@ -1905,11 +2320,17 @@ fn handle_cmd(mut stream: TcpStream, shell: &str, token: &[u8]) {
             if stream.write_all(b"OK 0 0\n").is_err() {
                 return;
             }
-            let mut payload = vec![0u8; size as usize];
-            if stream.read_exact(&mut payload).is_err() {
-                reply_err(&mut stream, "short execin payload");
-                return;
-            }
+            let payload = match read_exact_until(
+                &mut stream,
+                size as usize,
+                Instant::now() + Duration::from_secs(300),
+            ) {
+                Ok(payload) => payload,
+                Err(message) => {
+                    reply_err(&mut stream, &message);
+                    return;
+                }
+            };
             let (text, code) = run_capture(shell, &command, Some(&payload));
             reply(&mut stream, code, text.as_bytes());
         }
@@ -1917,14 +2338,17 @@ fn handle_cmd(mut stream: TcpStream, shell: &str, token: &[u8]) {
             // The never-touch rules apply to reads too: the OTA lane,
             // the raw eMMC and the factory-reset trigger are not the
             // daemon's to hand out either.
-            if let Some(rule) = refused_path(&rest) {
+            if let Some(rule) = read_refused(&rest) {
                 reply_err(
                     &mut stream,
                     &format!("refusing to read {} (never-touch rule {})", rest, rule),
                 );
                 return;
             }
-            match fs::metadata(&rest) {
+            // The file as the kernel resolves it: that is the file that
+            // is read, and the rules were just checked against it.
+            let target = resolved_path(&rest);
+            match fs::metadata(&target) {
             // Only a regular file is served.  A block device reports a
             // length of zero, so the size limit below would not apply to
             // it and `PULL /dev/mmcblk0` would read the raw eMMC into
@@ -1942,7 +2366,7 @@ fn handle_cmd(mut stream: TcpStream, shell: &str, token: &[u8]) {
                     MAX_TRANSFER_BYTES
                 ),
             ),
-            Ok(_) => match fs::read(&rest) {
+            Ok(_) => match fs::read(&target) {
                 Ok(bytes) => reply(&mut stream, 0, &bytes),
                 Err(error) => reply_err(&mut stream, &format!("cannot read {}: {}", rest, error)),
             },
@@ -1995,7 +2419,7 @@ fn handle_cmd(mut stream: TcpStream, shell: &str, token: &[u8]) {
             // The never-touch rules apply here too: a write to the OTA
             // lane, the engine's own shell or a raw partition is a
             // refusal, not a warning.
-            if let Some(rule) = refused_path(&path) {
+            if let Some(rule) = write_refused(&path) {
                 reply_err(
                     &mut stream,
                     &format!("refusing to write {} (never-touch rule {})", path, rule),
@@ -2006,11 +2430,20 @@ fn handle_cmd(mut stream: TcpStream, shell: &str, token: &[u8]) {
             if stream.write_all(b"OK 0 0\n").is_err() {
                 return;
             }
-            let mut buffer = vec![0u8; size as usize];
-            if stream.read_exact(&mut buffer).is_err() {
-                reply_err(&mut stream, "short push payload");
-                return;
-            }
+            // The whole payload has to arrive inside the deadline: the
+            // read timeout on the socket is per read, so a client that
+            // drips the payload in would hold the slot for ever.
+            let buffer = match read_exact_until(
+                &mut stream,
+                size as usize,
+                Instant::now() + Duration::from_secs(300),
+            ) {
+                Ok(buffer) => buffer,
+                Err(message) => {
+                    reply_err(&mut stream, &message);
+                    return;
+                }
+            };
             // A pushed script arrives without the exec bit unless the
             // client asks for it.
             let bits = mode.as_deref().and_then(|m| u32::from_str_radix(m, 8).ok());
@@ -2056,34 +2489,55 @@ fn cmd_connect(host: &str, port: u16) -> Result<TcpStream, String> {
         Ok(guard) => guard.clone(),
         Err(_) => Vec::new(),
     };
-    match raw_connect(host, port) {
-        Ok(mut stream) => {
-            if !token.is_empty() {
-                client_auth(&mut stream, &token)?;
-            }
-            Ok(stream)
-        }
-        Err(first) => {
-            if token.is_empty() {
-                return Err(first);
-            }
-            let wake_port = CLIENT_WAKE_PORT.load(Ordering::SeqCst);
-            wake_knock(host, wake_port, &token).map_err(|e| {
-                format!("{} (and the wake knock failed: {})", first, e)
-            })?;
-            for _ in 0..20 {
-                thread::sleep(Duration::from_millis(500));
-                if let Ok(mut stream) = raw_connect(host, port) {
-                    client_auth(&mut stream, &token)?;
+    let mut first_error: Option<String> = None;
+    for attempt in 0..21 {
+        match raw_connect(host, port) {
+            Ok(mut stream) => {
+                if token.is_empty() {
                     return Ok(stream);
                 }
+                match client_auth(&mut stream, &token) {
+                    Ok(()) => return Ok(stream),
+                    Err(error) => {
+                        // A token the lane refuses is an answer, not a
+                        // hiccup: it is not worth knocking again.
+                        if error.contains("refused the token") {
+                            return Err(error);
+                        }
+                        // The lane may still be binding itself after a
+                        // knock. Keep the first complaint and try again.
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
             }
-            Err(format!(
-                "{} - the lane stayed asleep after the wake knock",
-                first
-            ))
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
         }
+        if attempt == 0 {
+            if token.is_empty() {
+                break;
+            }
+            // The lane is asleep: the knock is what opens it.
+            let wake_port = CLIENT_WAKE_PORT.load(Ordering::SeqCst);
+            if let Err(error) = wake_knock(host, wake_port, &token) {
+                return Err(format!(
+                    "{} (and the wake knock failed: {})",
+                    first_error.clone().unwrap_or_default(),
+                    error
+                ));
+            }
+        }
+        thread::sleep(Duration::from_millis(500));
     }
+    Err(format!(
+        "{} - the lane stayed asleep after the wake knock",
+        first_error.unwrap_or_else(|| "no answer".to_string())
+    ))
 }
 
 /// Read a framed answer: "OK <exit> <bytes>\n" and then exactly <bytes>
@@ -2443,7 +2897,9 @@ fn main() {
     IDLE_SECS.store(args.idle_secs, Ordering::SeqCst);
     let session = Duration::from_secs(args.session_secs);
     let state_file = args.state_file.clone();
-    touch();
+    // Both lanes start awake, and both start their idle window now.
+    touch(Lane::Shell);
+    touch(Lane::Command);
 
     for (lane, port, first) in [
         (Lane::Shell, args.port, Some(listener)),
@@ -2471,9 +2927,12 @@ fn main() {
         let state_file = state_file.clone();
         let chain = args.fw_chain.clone();
         let wake_port = args.wake_port;
+        // The knock opens both lanes, and the daemon keeps their rules
+        // in shape while they are open.
+        let lanes = vec![(Lane::Shell, args.port), (Lane::Command, args.cmd_port)];
         let builder = thread::Builder::new().stack_size(SESSION_STACK);
         let _ = builder.spawn(move || {
-            wake_loop(listen, wake_port, token, state_file, chain);
+            wake_loop(listen, wake_port, token, state_file, chain, lanes);
         });
     }
 
@@ -2551,7 +3010,7 @@ mod tests {
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         thread::spawn(move || {
             if let Ok((stream, _)) = listener.accept() {
-                handle_cmd(stream, "/bin/sh", &[]);
+                handle_cmd(stream, "/bin/sh");
             }
         });
         let mut stream = match TcpStream::connect(("127.0.0.1", port)) {
@@ -2589,7 +3048,7 @@ mod tests {
         thread::spawn(move || {
             for stream in listener.incoming() {
                 match stream {
-                    Ok(stream) => handle_cmd(stream, "/bin/sh", &[]),
+                    Ok(stream) => handle_cmd(stream, "/bin/sh"),
                     Err(_) => break,
                 }
             }
@@ -2939,28 +3398,79 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    /// A fresh challenge, and the map that holds it.
+    fn challenge(peer: IpAddr) -> (String, HashMap<[u8; 16], (IpAddr, Instant)>) {
+        let mut challenges: HashMap<[u8; 16], (IpAddr, Instant)> = HashMap::new();
+        let nonce = crypto::random_bytes(16).expect("entropy");
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&nonce);
+        challenges.insert(key, (peer, Instant::now()));
+        (crypto::hex_encode(&nonce), challenges)
+    }
+
+    /// The answer to a challenge: the token's HMAC over the nonce.
+    fn answer(token: &[u8], nonce: &str) -> String {
+        let message = format!("{} {}", WAKE_CONTEXT, nonce);
+        let mac = crypto::hmac_sha256(token, message.as_bytes());
+        format!("WAKE {} {}", nonce, crypto::hex_encode(&mac))
+    }
+
     #[test]
-    fn a_knock_needs_the_token_the_stamp_and_the_address() {
+    fn a_knock_needs_the_token_and_the_challenge() {
         let token = test_token();
-        let stamp = now_secs();
-        let address = "192.168.31.5";
-        let mac = |stamp: u64, address: &str| {
-            let message = format!("{} {} {}", WAKE_CONTEXT, stamp, address);
-            crypto::hex_encode(&crypto::hmac_sha256(&token, message.as_bytes()))
-        };
-        let good = format!("WAKE {} {} {}", stamp, address, mac(stamp, address));
-        assert!(check_wake(&good, &token, address).is_ok());
-        // another token
+        let peer: IpAddr = "192.168.31.5".parse().expect("address");
+        let (nonce, mut challenges) = challenge(peer);
+        let good = answer(&token, &nonce);
+        assert!(check_wake(&good, &token, peer, &mut challenges).is_ok());
+    }
+
+    #[test]
+    fn a_knock_cannot_be_replayed() {
+        // The challenge is good for one answer. A captured knock that is
+        // sent again opens nothing.
+        let token = test_token();
+        let peer: IpAddr = "192.168.31.5".parse().expect("address");
+        let (nonce, mut challenges) = challenge(peer);
+        let good = answer(&token, &nonce);
+        assert!(check_wake(&good, &token, peer, &mut challenges).is_ok());
+        // The very same answer, a second time.
+        assert!(check_wake(&good, &token, peer, &mut challenges).is_err());
+    }
+
+    #[test]
+    fn a_knock_with_the_wrong_token_is_refused() {
+        let token = test_token();
         let other = crypto::hex_decode("ffeeddccbbaa99887766554433221100").expect("hex");
-        assert!(check_wake(&good, &other, address).is_err());
-        // another address
-        assert!(check_wake(&good, &token, "192.168.31.6").is_err());
-        // an old stamp
-        let old = stamp - 1000;
-        let stale = format!("WAKE {} {} {}", old, address, mac(old, address));
-        assert!(check_wake(&stale, &token, address).is_err());
-        // rubbish
-        assert!(check_wake("hello", &token, address).is_err());
+        let peer: IpAddr = "192.168.31.5".parse().expect("address");
+        let (nonce, mut challenges) = challenge(peer);
+        let good = answer(&other, &nonce);
+        assert!(check_wake(&good, &token, peer, &mut challenges).is_err());
+    }
+
+    #[test]
+    fn a_knock_from_another_address_is_refused() {
+        // The challenge belongs to the address it was handed to: it
+        // cannot be carried to the daemon by somebody else.
+        let token = test_token();
+        let peer: IpAddr = "192.168.31.5".parse().expect("address");
+        let (nonce, mut challenges) = challenge(peer);
+        let good = answer(&token, &nonce);
+        let other: IpAddr = "192.168.31.6".parse().expect("address");
+        assert!(check_wake(&good, &token, other, &mut challenges).is_err());
+    }
+
+    #[test]
+    fn a_knock_does_not_need_the_clock() {
+        // The TV's clock starts at the epoch and the cloud sets it
+        // minutes after the boot, so a knock that carried a timestamp
+        // would be refused for ever. The challenge is the daemon's own
+        // and there is no time in the answer at all.
+        let token = test_token();
+        let nonce = "00112233445566778899aabbccddeeff";
+        let payload = answer(&token, nonce);
+        let fields: Vec<&str> = payload.split_whitespace().collect();
+        assert_eq!(fields.len(), 3, "unexpected payload: {}", payload);
+        assert_eq!(fields[1], nonce);
     }
 
     #[test]
@@ -2988,5 +3498,193 @@ mod tests {
             let answer = client_auth(&mut stream, offered);
             assert_eq!(answer.is_ok(), expected, "unexpected verdict: {:?}", answer);
         }
+    }
+
+    // --- the lanes: slots, sleep and the symlink fence --------------------
+
+    /// A free TCP port on the loopback.
+    fn free_port() -> u16 {
+        match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => listener.local_addr().map(|a| a.port()).unwrap_or(0),
+            Err(_) => 0,
+        }
+    }
+
+    /// Is something listening on this port?
+    fn port_open(port: u16) -> bool {
+        TcpStream::connect(("127.0.0.1", port)).is_ok()
+    }
+
+    /// Start a lane on a free port, with a short idle window.
+    fn start_test_lane(lane: Lane, idle: Duration) -> Option<u16> {
+        let port = free_port();
+        if port == 0 {
+            return None;
+        }
+        let token = test_token();
+        let state = format!(
+            "/tmp/vidaa-su-test-state-{}-{}.txt",
+            std::process::id(),
+            lane.name()
+        );
+        // The peer check is the LAN's own; the test is on the loopback.
+        ALLOW_ANY.store(true, Ordering::SeqCst);
+        thread::spawn(move || {
+            lane_loop(
+                lane,
+                "127.0.0.1".to_string(),
+                port,
+                "/bin/sh".to_string(),
+                token,
+                idle,
+                Duration::from_secs(60),
+                state,
+                "VIDAA_SU_NO_SUCH_CHAIN".to_string(),
+                None,
+            );
+        });
+        for _ in 0..50 {
+            if port_open(port) {
+                return Some(port);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        None
+    }
+
+    #[test]
+    fn a_silent_client_cannot_hold_the_lane() {
+        // Four clients that connect and say nothing must not be able to
+        // take the command lane's slots away from the owner. The slot
+        // is taken after the handshake, so these four hold a pending
+        // handshake each and nothing more - and the owner's own client
+        // still gets in.
+        let port = match start_test_lane(Lane::Command, Duration::from_secs(900)) {
+            Some(port) => port,
+            None => return,
+        };
+        let token = test_token();
+        let mut silent = Vec::new();
+        for _ in 0..4 {
+            if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
+                silent.push(stream);
+            }
+        }
+        thread::sleep(Duration::from_millis(300));
+        let mut stream = match TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => stream,
+            Err(_) => panic!("the lane refused the owner"),
+        };
+        assert!(
+            client_auth(&mut stream, &token).is_ok(),
+            "the owner was locked out of its own lane"
+        );
+        let _ = silent;
+    }
+
+    #[test]
+    fn one_lane_going_idle_does_not_close_the_other() {
+        // The lanes sleep on their own: the shell lane falling asleep
+        // must not close a command lane that is still in use.
+        let shell_port = match start_test_lane(Lane::Shell, Duration::from_secs(1)) {
+            Some(port) => port,
+            None => return,
+        };
+        let cmd_port = match start_test_lane(Lane::Command, Duration::from_secs(1)) {
+            Some(port) => port,
+            None => return,
+        };
+        // Keep the command lane in use.
+        let keeper = thread::spawn(|| {
+            for _ in 0..30 {
+                touch(Lane::Command);
+                thread::sleep(Duration::from_millis(200));
+            }
+        });
+        thread::sleep(Duration::from_millis(2500));
+        assert!(!port_open(shell_port), "the shell lane did not go to sleep");
+        assert!(
+            port_open(cmd_port),
+            "the command lane was closed by the shell lane's idleness"
+        );
+        drop(keeper);
+    }
+
+    #[test]
+    fn the_state_file_says_what_each_lane_is_doing() {
+        // One line per lane: the lanes sleep on their own, and the
+        // firewall has to know about each of them.
+        let path = format!("/tmp/vidaa-su-state-test-{}.txt", std::process::id());
+        write_state(&path);
+        let text = fs::read_to_string(&path).expect("state");
+        assert_eq!(text.lines().count(), 2, "unexpected state file: {}", text);
+        assert!(text.contains("shell "), "unexpected state file: {}", text);
+        assert!(text.contains("command "), "unexpected state file: {}", text);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_read_through_a_symlink_is_held_to_the_rules() {
+        // A symlink is a path that points somewhere else, and the rules
+        // are about paths: /var/local/link -> /OAD/pkgs is a path into
+        // the OTA lane wearing another name.
+        let dir = std::env::temp_dir().join(format!("vidaa-su-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("/OAD/pkgs/download/pkg.ipk", &link).expect("symlink");
+        let path = link.to_string_lossy().to_string();
+        assert!(
+            read_refused(&path).is_some(),
+            "a symlink into the OTA lane was served"
+        );
+        // The path the kernel resolves to is the one the rules see.
+        assert_eq!(resolved_path(&path), "/OAD/pkgs/download/pkg.ipk");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_push_through_an_intermediate_symlink_is_refused() {
+        // The link is not the last component: it sits between the root
+        // and the file, and a write through it lands in the guarded
+        // tree all the same.
+        let dir = std::env::temp_dir().join(format!("vidaa-su-deep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let guarded = dir.join("guarded");
+        fs::create_dir_all(guarded.join("sub")).expect("dir");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&guarded, &link).expect("symlink");
+        let victim = link.join("sub").join("victim.txt");
+        let path = victim.to_string_lossy().to_string();
+        assert!(
+            write_refused(&path).is_some(),
+            "a write through an intermediate symlink was allowed"
+        );
+        let result = write_atomic(&path, b"PWNED", None);
+        assert!(result.is_err(), "the write went through the symlink");
+        assert!(!guarded.join("sub").join("victim.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_idle_window_must_not_be_zero() {
+        // Zero is not "no window": it is a window of nothing, and the
+        // lane would sleep before it ever served anybody.
+        assert!(parse_args(&argv(&["vidaa-su", "--idle-secs", "0"])).is_err());
+        assert!(parse_args(&argv(&["vidaa-su", "--session-secs", "0"])).is_err());
+        assert!(parse_args(&argv(&["vidaa-su", "--idle-secs", "60"])).is_ok());
+    }
+
+    #[test]
+    fn a_host_route_is_not_the_lan_mask() {
+        // A /32 route is one address. Taking its mask would refuse
+        // every peer but that one.
+        let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
+                     wlan0\t00000000\t011FA8C0\t0003\t0\t0\t0\t00000000\n\
+                     wlan0\t0000000A\t00000000\t0001\t0\t0\t0\tFFFFFFFF\n\
+                     wlan0\t001FA8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\n";
+        let mask = mask_from_route_table(table).expect("no mask");
+        assert_eq!(mask, [255, 255, 255, 0]);
+        assert_eq!(mask_prefix(mask), 24);
     }
 }

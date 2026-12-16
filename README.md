@@ -21,11 +21,18 @@ that runs on the same TV.
   beside it.
 - **Two lanes** - a plain root shell (2323) and a command lane (2324) whose
   output is exactly what the command printed.
-- **The lane sleeps** - after 15 idle minutes the daemon closes both ports:
+- **The lanes sleep** - after 15 idle minutes the daemon closes a port:
   the listener is dropped, so the port is *gone*, not merely refusing. The
-  host knocks on the wake port (2325, UDP) with the token and the lanes open
-  again for another 15 minutes. The rest of the day, the TV has no root
-  lane listening at all.
+  two lanes sleep on their own: the command lane going idle does not close
+  a shell lane that is still busy. The host knocks on the wake port (2325,
+  UDP) and the lanes open again for another 15 minutes. The rest of the
+  day, the TV has no root lane listening at all.
+- **The knock is a challenge** - the daemon hands out a fresh nonce and the
+  host answers with HMAC-SHA256 over it. Nothing in the answer is a
+  timestamp: the TV's clock starts at the epoch and the cloud sets it
+  minutes after the boot, so a knock that carried a stamp was refused for
+  ever. The nonce is good for one answer only, so a captured knock cannot
+  be replayed.
 - **A token, not a password** - every client proves it holds the secret
   before it gets anything: the daemon sends a fresh nonce and the client
   answers with HMAC-SHA256 over it. The secret never crosses the wire, and
@@ -33,6 +40,10 @@ that runs on the same TV.
   Five wrong answers and the peer is out for five minutes - a client that
   simply hangs up is not a guess and is not counted as one, so a port
   check can never lock the owner's own host out of its lane.
+- **The slot is taken after the handshake** - a client that connects and
+  says nothing holds a handshake, not a session. Four silent connections
+  used to take every slot of the command lane, and the owner was locked
+  out of its own lane.
 - **Raw file transfer** - `PUSH` and `PULL` move bytes with no base64, no
   shell and no echo.  A push lands on a temp file and is renamed over the
   target, so a push that dies half way leaves the old file, not a broken
@@ -53,15 +64,19 @@ that runs on the same TV.
   system partitions, the raw eMMC, the factory-reset trigger and the OTA
   marker. A match is a refusal, never a warning. Only regular files are
   served: a block device reports a length of zero, so the size limit would
-  not have stopped a read of the raw eMMC.
+  not have stopped a read of the raw eMMC. The rules are checked against
+  the path the kernel resolves to, so a symlink cannot smuggle a guarded
+  file past them, and a write through a symlink is refused at any depth.
 - **A clean exit** - the pidfile is removed on `SIGTERM`/`SIGINT`, and a
   second daemon refuses to start while the first is alive.
-- **A state file the supervisor can trust** - `awake <secs>` or
-  `asleep <secs>`, written as soon as the lane binds and again when it
-  goes to sleep. The supervisor reads it to decide whether the ports
-  should be reachable, so it has to be right from the first second -
-  a stale `asleep` in it would make the supervisor take the firewall
-  rule away from a lane that is open.
+- **A state file the supervisor can trust** - one line per lane
+  (`shell awake <secs>`, `command asleep <secs>`), written as soon as the
+  lane binds and again when it goes to sleep. The supervisor reads it to
+  decide whether the ports should be reachable, so it has to be right
+  from the first second - a stale `asleep` in it would make the
+  supervisor take the firewall rule away from a lane that is open, and
+  one flag for both lanes would take a busy lane's rule away with the
+  other lane's idleness.
 
 ## Install
 
@@ -72,7 +87,7 @@ else goes on the TV, and nothing else is needed from another project.
 
 ```sh
 ./scripts/build.sh        # target/armv7-unknown-linux-musleabihf/release/vidaa-su
-cargo test                # 35 tests (33 unit + 2 integration)
+cargo test                # 47 tests (44 unit + 3 integration)
 ```
 
 ### 2. Put it on the TV
@@ -162,7 +177,8 @@ vidaa-su --host <tv-ip> status
 knows and the lane's own state:
 
 ```
-lane: awake (idle window 900 s, 3 s since the last client)
+shell lane: awake (idle window 900 s, 3 s since the last client)
+command lane: awake (3 s since the last client)
 ```
 
 `asleep` means the root lane is not listening at all.  The client knocks
@@ -172,8 +188,9 @@ not have to know anything about it.
 ### 6. The firewall
 
 **The daemon scopes itself** - it serves the TV's own home network and
-refuses every other peer, and it writes a state file (`awake` or
-`asleep`) that the TV's own hardening loop reads: while the lane sleeps,
+refuses every other peer, and it writes a state file - one line per lane,
+`shell awake <secs>` and `command asleep <secs>` - that the TV's own
+hardening loop reads: while a lane sleeps,
 the loop closes the ports in the firewall too, so they are not even
 reachable.  The wake port (UDP 2325) stays open, because that is how the
 lane is woken - and it opens nothing without the token.
@@ -214,9 +231,9 @@ port and waits for it to come up - the command does not have to be repeated.
 | `--allow-any` | off | serve every peer, not only the home network |
 | `--token-file PATH` | `/var/local/root-only/vidaa-su.token` | the shared secret |
 | `--no-auth` | off | run without a token - the old, open lane |
-| `--idle-secs N` | 900 | close the lanes after N idle seconds |
+| `--idle-secs N` | 900 | close a lane after N idle seconds (at least 1) |
 | `--wake-port PORT` | 2325 | the UDP port the knock arrives on |
-| `--state-file PATH` | `/var/local/vidaa-su.state` | awake/asleep, for the firewall |
+| `--state-file PATH` | `/var/local/vidaa-su.state` | one line per lane, for the firewall |
 | `--session-secs N` | 1800 | the life limit of a root shell session |
 | `--pidfile PATH` | - | write the pid, remove it on exit |
 | `--shell PATH` | `/bin/sh` | the shell to run |
