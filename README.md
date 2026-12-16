@@ -238,6 +238,36 @@ port and waits for it to come up - the command does not have to be repeated.
 | `--pidfile PATH` | - | write the pid, remove it on exit |
 | `--shell PATH` | `/bin/sh` | the shell to run |
 
+## Known limits
+
+Three things this daemon does on purpose, so that nobody has to read the
+source to find out:
+
+* **A command that times out kills its shell, not its children.**  The
+  command runs in the shell's own process group, and the timeout takes
+  the shell down; a child the command started can outlive it.  The
+  daemon has no dependencies, and a group kill needs one that the
+  standard library does not have.  The children of a timed-out command
+  are the owner's own - they were root to begin with.
+* **`exec` takes a command line, not an argv.**  The arguments are
+  joined with a space, so `exec sh -c "echo a b"` arrives as
+  `sh -c echo a b`.  Quote the whole command instead:
+  `exec "sh -c 'echo a b'"`.
+* **Every refused client is logged.**  A wrong token from the LAN is
+  logged with the address.  The log is trimmed by the service script, so
+  it cannot fill the partition - but a flood of wrong tokens is visible
+  in it, on purpose.
+
+## The reboot
+
+`REBOOT` answers `rebooting` only when the reboot binary is really
+there: if it is missing, the answer is an error instead of a promise the
+TV cannot keep.  The binary is `/bin/reboot`, and
+`VIDAA_SU_REBOOT` points it somewhere else - the daemon's environment
+comes from the root-owned service script, so nobody else can move it,
+and the tests use it to check the answer without rebooting the machine
+the test runs on.
+
 ## Teardown
 
 ```sh

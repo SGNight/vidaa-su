@@ -832,6 +832,19 @@ fn euid() -> Option<u32> {
 /// an app user could make it a symlink and aim the root daemon's write at
 /// the OTA lane or the engine's own tree.  The launch request refuses the
 /// same thing, so it is refused here as well.
+/// The binary that reboots the TV.
+///
+/// It is a variable, not a constant, so that the answer can be tested
+/// without rebooting the machine the test runs on.  The daemon's
+/// environment comes from the root-owned service script, so nobody else
+/// can point it somewhere else.
+fn reboot_binary() -> std::path::PathBuf {
+    match std::env::var_os("VIDAA_SU_REBOOT") {
+        Some(path) if !path.is_empty() => std::path::PathBuf::from(path),
+        _ => std::path::PathBuf::from("/bin/reboot"),
+    }
+}
+
 fn write_atomic(path: &str, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
     let target = Path::new(path);
     let parent = target.parent().unwrap_or(Path::new("/"));
@@ -863,6 +876,11 @@ fn write_atomic(path: &str, bytes: &[u8], mode: Option<u32>) -> std::io::Result<
             {
                 Ok(mut file) => {
                     file.write_all(bytes)?;
+                    // The bytes are on the disk before the name is put in
+                    // place: a power cut between the write and the
+                    // rename must not leave a half-written file under
+                    // the name the daemon was asked to write.
+                    file.sync_all()?;
                     created = true;
                     break;
                 }
@@ -1668,13 +1686,10 @@ fn wake_loop(
                     let _ = socket.send_to(reply.as_bytes(), from);
                     continue;
                 }
-                let rest = match text.strip_prefix("WAKE ") {
-                    Some(rest) => rest,
-                    None => {
-                        eprintln!("vidaa-su: refused a wake knock from {}: not a knock", from.ip());
-                        continue;
-                    }
-                };
+                if text.strip_prefix("WAKE ").is_none() {
+                    eprintln!("vidaa-su: refused a wake knock from {}: not a knock", from.ip());
+                    continue;
+                }
                 match check_wake(&text, &token, from.ip(), &mut challenges) {
                     Ok(()) => {
                         // The answer proves the sender holds the token, so a
@@ -2445,16 +2460,42 @@ fn handle_cmd(mut stream: TcpStream, shell: &str) {
                 }
             };
             // A pushed script arrives without the exec bit unless the
-            // client asks for it.
-            let bits = mode.as_deref().and_then(|m| u32::from_str_radix(m, 8).ok());
+            // client asks for it.  A mode that cannot be read is an
+            // error, not a silence: the file would land with a mode
+            // nobody asked for, and the client would never know.
+            let bits = match mode.as_deref() {
+                None => None,
+                Some(text) => match u32::from_str_radix(text, 8) {
+                    Ok(bits) => Some(bits & 0o7777),
+                    Err(_) => {
+                        reply_err(
+                            &mut stream,
+                            &format!("mode={} is not an octal mode", text),
+                        );
+                        return;
+                    }
+                },
+            };
             match write_atomic(&path, &buffer, bits) {
                 Ok(()) => reply(&mut stream, 0, format!("{}\n", buffer.len()).as_bytes()),
                 Err(error) => reply_err(&mut stream, &format!("cannot write {}: {}", path, error)),
             }
         }
         "REBOOT" => {
+            // The answer has to be true: a "rebooting" that never
+            // reboots leaves the client waiting for a TV that is still
+            // up.  The binary is checked before the answer is sent, so
+            // a missing reboot is reported instead of swallowed.
+            let reboot = reboot_binary();
+            if !reboot.exists() {
+                reply_err(
+                    &mut stream,
+                    &format!("there is no {} on this TV", reboot.display()),
+                );
+                return;
+            }
             reply(&mut stream, 0, b"rebooting\n");
-            let _ = Command::new("/bin/reboot").spawn();
+            let _ = Command::new(&reboot).spawn();
         }
         "LAUNCH" => {
             let (text, code) = launch_app(&rest);
@@ -3303,6 +3344,77 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "the command waited for the background job"
+        );
+    }
+
+    #[test]
+    fn a_push_with_a_mode_that_cannot_be_read_is_refused() {
+        // A mode that cannot be parsed used to be ignored: the file
+        // landed with a mode nobody asked for and the client never
+        // heard about it.
+        let port = match start_lane() {
+            Some(port) => port,
+            None => return,
+        };
+        let path = format!("/tmp/vidaa-su-mode-{}.bin", std::process::id());
+        let _ = fs::remove_file(&path);
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .write_all(format!("PUSH {} 5 mode=999\n", path).as_bytes())
+            .expect("send");
+        // The ready line comes first.
+        let mut byte = [0u8; 1];
+        let mut head = String::new();
+        loop {
+            stream.read_exact(&mut byte).expect("ready");
+            if byte[0] == b'\n' {
+                break;
+            }
+            head.push(byte[0] as char);
+        }
+        assert!(head.starts_with("OK"), "unexpected ready line: {}", head);
+        stream.write_all(b"hello").expect("payload");
+        // The answer comes back on this connection.
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).expect("answer");
+        assert!(
+            answer.starts_with("ERR"),
+            "the push with the bad mode must be refused: {}",
+            answer
+        );
+        assert!(
+            answer.contains("mode"),
+            "the answer must say what was wrong: {}",
+            answer
+        );
+        assert!(
+            !Path::new(&path).exists(),
+            "the file landed even though the mode was refused"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_reboot_that_cannot_happen_is_reported() {
+        // The answer must not be a "rebooting" that never reboots.
+        let port = match start_lane() {
+            Some(port) => port,
+            None => return,
+        };
+        std::env::set_var("VIDAA_SU_REBOOT", "/nonexistent/reboot");
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream.write_all(b"REBOOT\n").expect("send");
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).expect("answer");
+        assert!(
+            answer.starts_with("ERR"),
+            "a reboot that cannot happen must be refused: {}",
+            answer
+        );
+        assert!(
+            answer.contains("/nonexistent/reboot"),
+            "the answer must name the binary that is missing: {}",
+            answer
         );
     }
 

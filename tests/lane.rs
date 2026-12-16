@@ -9,7 +9,7 @@
 use std::fs;
 use std::io::Read;
 use std::net::TcpStream;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -28,6 +28,20 @@ fn is_open(port: u16) -> bool {
         Duration::from_millis(500),
     )
     .is_ok()
+}
+
+/// The daemon under test, killed when the test ends.
+///
+/// A failed assertion must not leave the daemon running: it would keep
+/// its ports, and the next run would find them taken - which is how a
+/// flaky test becomes a flaky *machine*.
+struct Daemon(Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// Run the client and give back what it printed.
@@ -61,25 +75,31 @@ fn the_lanes_sleep_and_the_knock_wakes_them() {
     let port = free_port();
     let wake_port = free_port();
 
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_vidaa-su"))
-        .arg("-p")
-        .arg(free_port().to_string())
-        .arg("--cmd-port")
-        .arg(port.to_string())
-        .arg("--listen")
-        .arg("127.0.0.1")
-        .arg("--token-file")
-        .arg(&token_path)
-        .arg("--state-file")
-        .arg(&state_path)
-        .arg("--wake-port")
-        .arg(wake_port.to_string())
-        .arg("--idle-secs")
-        .arg("2")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("daemon");
+    // The daemon's own log is kept: a test that fails has to leave
+    // the evidence behind, not just a number.
+    let log_path = format!("{}/daemon.log", dir);
+    let log = fs::File::create(&log_path).expect("log");
+    let mut daemon = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_vidaa-su"))
+            .arg("-p")
+            .arg(free_port().to_string())
+            .arg("--cmd-port")
+            .arg(port.to_string())
+            .arg("--listen")
+            .arg("127.0.0.1")
+            .arg("--token-file")
+            .arg(&token_path)
+            .arg("--state-file")
+            .arg(&state_path)
+            .arg("--wake-port")
+            .arg(wake_port.to_string())
+            .arg("--idle-secs")
+            .arg("2")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .expect("daemon"),
+    );
 
     // The lane comes up, and the client with the token gets in.
     let mut up = false;
@@ -115,12 +135,28 @@ fn the_lanes_sleep_and_the_knock_wakes_them() {
             break;
         }
     }
-    assert!(closed, "the lane stayed open after the idle window");
-    let state = fs::read_to_string(&state_path).unwrap_or_default();
+    assert!(
+        closed,
+        "the lane stayed open after the idle window: {}",
+        fs::read_to_string(&log_path).unwrap_or_default()
+    );
+    // The port goes before the state file says so: the firewall rule
+    // goes with the port, and only then does the state say asleep.  So
+    // the state is read with a little patience - reading it once would
+    // catch the daemon between the two.
+    let mut state = String::new();
+    for _ in 0..50 {
+        state = fs::read_to_string(&state_path).unwrap_or_default();
+        if state.contains("command asleep") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
     assert!(
         state.contains("command asleep"),
-        "the state file does not say asleep: {}",
-        state
+        "the state file does not say asleep: {}\n{}",
+        state,
+        fs::read_to_string(&log_path).unwrap_or_default()
     );
 
     // The client's knock wakes it again, and the client carries on.
@@ -128,8 +164,7 @@ fn the_lanes_sleep_and_the_knock_wakes_them() {
     assert!(ok, "the knock did not wake the lane: {}", answer);
     assert_eq!(answer, "pong", "unexpected answer: {}", answer);
 
-    let _ = daemon.kill();
-    let _ = daemon.wait();
+    drop(daemon);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -146,7 +181,7 @@ fn a_client_that_hangs_up_does_not_lock_the_peer_out() {
     let port = free_port();
     let wake_port = free_port();
 
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_vidaa-su"))
+    let mut daemon = Daemon(Command::new(env!("CARGO_BIN_EXE_vidaa-su"))
         .arg("-p")
         .arg(free_port().to_string())
         .arg("--cmd-port")
@@ -162,7 +197,8 @@ fn a_client_that_hangs_up_does_not_lock_the_peer_out() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("daemon");
+        .expect("daemon"),
+    );
 
     let mut up = false;
     for _ in 0..60 {
@@ -193,8 +229,7 @@ fn a_client_that_hangs_up_does_not_lock_the_peer_out() {
     assert!(ok, "the peer was locked out by silent connections: {}", answer);
     assert_eq!(answer, "pong");
 
-    let _ = daemon.kill();
-    let _ = daemon.wait();
+    drop(daemon);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -214,7 +249,7 @@ fn a_client_without_the_token_is_refused() {
     let port = free_port();
     let wake_port = free_port();
 
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_vidaa-su"))
+    let mut daemon = Daemon(Command::new(env!("CARGO_BIN_EXE_vidaa-su"))
         .arg("-p")
         .arg(free_port().to_string())
         .arg("--cmd-port")
@@ -230,7 +265,8 @@ fn a_client_without_the_token_is_refused() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("daemon");
+        .expect("daemon"),
+    );
 
     let mut up = false;
     for _ in 0..60 {
@@ -249,7 +285,6 @@ fn a_client_without_the_token_is_refused() {
     assert!(ok, "the client with the right token was refused");
     assert_eq!(answer, "pong");
 
-    let _ = daemon.kill();
-    let _ = daemon.wait();
+    drop(daemon);
     let _ = fs::remove_dir_all(&dir);
 }
