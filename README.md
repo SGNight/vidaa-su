@@ -221,6 +221,20 @@ The client finds the token at `~/.config/vidaa-su/token`, or at
 `--token-file`.  When the lane is asleep the client knocks on the wake
 port and waits for it to come up - the command does not have to be repeated.
 
+**Which lane the client speaks.** The verbs above - `exec`, `pull`,
+`push`, `launch`, `reboot` - go over the **command lane** (2324),
+the line protocol.  The **shell lane** (2323) is the interactive one,
+and this client never uses it; the JS client in the launcher
+(`tools/launcher-host/root-channel.cjs`) speaks that lane, knocks
+first, and falls back to it when the command lane is not there.
+
+The difference matters when the lanes are tested.  A command over the
+command lane says **nothing** about the shell lane's sleep: the shell
+lane can be asleep - no listener, no firewall rule, `shell asleep` in
+the state file - while the command lane still answers every request.
+Only a client that talks to the shell lane can prove the sleep and the
+knock that wakes it.
+
 ## Flags
 
 | Flag | Default | What it does |
