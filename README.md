@@ -39,7 +39,11 @@ that runs on the same TV.
 - **LAN-scoped by the daemon** - it serves the TV's own home network and
   refuses anything else. The subnet comes from the TV's own mask
   (`/proc/net/route`), not from a guess: the old /16 rule was 65k
-  addresses wide.
+  addresses wide. The mask of the *default* route is not always the
+  LAN's mask - this TV's table carries a zero mask there - so the route
+  to the LAN is used when the default route says nothing. A mask of zero
+  would have made the network 0.0.0.0/0: every peer in, and the port
+  open to the internet.
 - **Bounded** - 8 shell sessions, 4 command sessions, 64 MB per transfer, a
   120 s exec timeout, an 8 MB output cap, and a 30 minute life limit on a
   root shell session.
@@ -50,6 +54,12 @@ that runs on the same TV.
   not have stopped a read of the raw eMMC.
 - **A clean exit** - the pidfile is removed on `SIGTERM`/`SIGINT`, and a
   second daemon refuses to start while the first is alive.
+- **A state file the supervisor can trust** - `awake <secs>` or
+  `asleep <secs>`, written as soon as the lane binds and again when it
+  goes to sleep. The supervisor reads it to decide whether the ports
+  should be reachable, so it has to be right from the first second -
+  a stale `asleep` in it would make the supervisor take the firewall
+  rule away from a lane that is open.
 
 ## Install
 

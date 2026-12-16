@@ -90,6 +90,17 @@ fn the_lanes_sleep_and_the_knock_wakes_them() {
         }
     }
     assert!(up, "the lane did not come up");
+
+    // The state file has to say awake as soon as the lane is open: the
+    // supervisor reads it, and a stale "asleep" in it makes the
+    // supervisor take the firewall rule away from a lane that is up.
+    let state = fs::read_to_string(&state_path).unwrap_or_default();
+    assert!(
+        state.starts_with("awake"),
+        "the state file does not say awake: {}",
+        state
+    );
+
     let (ok, answer) = client(port, wake_port, &token_path, "ping");
     assert!(ok, "the client was refused: {}", answer);
     assert_eq!(answer, "pong", "unexpected answer: {}", answer);

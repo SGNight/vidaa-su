@@ -265,30 +265,69 @@ fn pid_is_daemon(pid: u32, binary: &str) -> bool {
 ///
 /// The mask of the default route is the mask of the LAN the TV joined.
 /// None when the file cannot be read - the caller falls back to the /16.
+///
+/// The default route's mask is not always the LAN's mask.  This TV's
+/// table says
+///
+/// ```
+/// wlan0  00000000  011FA8C0  ...  00000000   <- the default route, mask 0
+/// wlan0  001FA8C0  00000000  ...  00FFFFFF   <- the LAN, mask /24
+/// ```
+///
+/// so the default route's mask is 0.0.0.0, and a network of 0.0.0.0/0
+/// would open the daemon's port to the whole internet.  When that
+/// happens the mask of the LAN route is used instead.
 fn lan_mask() -> Option<[u8; 4]> {
     let text = fs::read_to_string("/proc/net/route").ok()?;
+    mask_from_route_table(&text)
+}
+
+/// The mask, out of the text of /proc/net/route.
+fn mask_from_route_table(text: &str) -> Option<[u8; 4]> {
+    let mut default: Option<[u8; 4]> = None;
+    let mut lan: Option<[u8; 4]> = None;
     for line in text.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 8 {
             continue;
         }
-        // Destination 00000000 is the default route.
-        if fields[1] != "00000000" {
-            continue;
-        }
         let hex = fields[7];
         if hex.len() != 8 {
-            return None;
+            continue;
         }
         // The mask is little endian in this file.
         let mut bytes = [0u8; 4];
+        let mut parsed = true;
         for i in 0..4 {
-            bytes[3 - i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+            match u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) {
+                Ok(byte) => bytes[3 - i] = byte,
+                Err(_) => {
+                    parsed = false;
+                    break;
+                }
+            }
         }
-        return Some(bytes);
+        if !parsed {
+            continue;
+        }
+        if fields[1] == "00000000" {
+            // Destination 00000000 is the default route.
+            if default.is_none() {
+                default = Some(bytes);
+            }
+        } else if lan.is_none() && mask_prefix(bytes) > 0 {
+            // A route to a network, with a real mask: that is the LAN.
+            lan = Some(bytes);
+        }
     }
-    None
+    match default {
+        // A default route with a real mask is the LAN's mask.
+        Some(mask) if mask_prefix(mask) > 0 => Some(mask),
+        // A zero mask says nothing: the LAN route knows the mask.
+        _ => lan,
+    }
 }
+
 
 /// Are two addresses in the same subnet?
 fn same_subnet(peer: [u8; 4], local: [u8; 4], mask: [u8; 4]) -> bool {
@@ -744,6 +783,10 @@ fn ensure_rule(chain: &str, proto: &str, port: u16) {
             return;
         }
     };
+    // A rule that is wider than the TV's own network - one with no
+    // source at all, or one for 0.0.0.0/0 - opens the port to the whole
+    // internet.  Those go before the narrow one goes in.
+    drop_wider_rules(chain, proto, port, &network);
     for binary in ["/usr/local/bin/iptables", "iptables"] {
         let check = Command::new(binary)
             .args([
@@ -812,6 +855,46 @@ fn ensure_rule(chain: &str, proto: &str, port: u16) {
 
 /// The wake port: it has to be reachable, or the host cannot wake the
 /// lane at all.
+/// Delete the ACCEPT rules for this port that are wider than the
+/// network the daemon wants: a rule with no source, or one left for
+/// another subnet, is a hole the owner did not ask for.
+fn drop_wider_rules(chain: &str, proto: &str, port: u16, network: &str) {
+    for binary in ["/usr/local/bin/iptables", "iptables"] {
+        let listing = Command::new(binary)
+            .args(["-S", chain])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+        let listing = match listing {
+            Ok(listing) if listing.status.success() => listing,
+            _ => return,
+        };
+        let text = String::from_utf8_lossy(&listing.stdout).to_string();
+        for line in text.lines() {
+            if !line.contains(&format!("--dport {}", port)) {
+                continue;
+            }
+            if !line.contains(&format!("-p {}", proto)) || !line.contains("-j ACCEPT") {
+                continue;
+            }
+            // The rule we want is left alone.
+            if line.contains(&format!("-s {}", network)) {
+                continue;
+            }
+            let mut args: Vec<String> = line.split_whitespace().map(|part| part.to_string()).collect();
+            if args.len() < 2 || args[0] != "-A" {
+                continue;
+            }
+            args[0] = "-D".to_string();
+            let _ = Command::new(binary)
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 fn ensure_wake_rule(chain: &str, port: u16) {
     ensure_rule(chain, "udp", port);
 }
@@ -920,6 +1003,9 @@ fn client_auth(stream: &mut TcpStream, token: &[u8]) -> Result<(), String> {
     let _ = stream.flush();
     let verdict = read_line(stream, 64, Instant::now() + Duration::from_secs(10))
         .map_err(|e| format!("no verdict: {}", e))?;
+    // read_line bounds the read it does; the answer that comes after it
+    // has no deadline of its own, so the socket goes back to waiting.
+    let _ = stream.set_read_timeout(None);
     if verdict.trim() == "AUTHOK" {
         Ok(())
     } else {
@@ -1029,6 +1115,15 @@ fn lane_loop(
     let mut listener = first;
     if let Some(bound) = listener.as_ref() {
         let _ = bound.set_nonblocking(true);
+    }
+    if listener.is_some() {
+        // The listener was bound before the loop started - the daemon
+        // binds at startup so a bad port is reported at once.  The rule
+        // and the state file belong here too: the hardening loop reads
+        // the state file, and a stale "asleep" in it would make the
+        // loop take the rule away from a lane that is open.
+        ensure_lane_rule(&chain, port);
+        write_state(&state_file, "awake");
     }
     loop {
         if !AWAKE.load(Ordering::SeqCst) {
@@ -2541,6 +2636,24 @@ mod tests {
         let raw = b"/var/local/vidaa-adblocker/vidaa-adblocker\0--listen\0127.0.0.1\0";
         assert!(cmdline_is_daemon(raw, "vidaa-adblocker"));
         assert!(!cmdline_is_daemon(raw, "vidaa-su"));
+    }
+
+    #[test]
+    fn the_zero_mask_of_the_default_route_is_not_the_lan_mask() {
+        // This TV's own route table.  The default route carries a zero
+        // mask, so a network of 0.0.0.0/0 would open the daemon's port
+        // to the whole internet - and would let any peer past the
+        // subnet check.
+        let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+                     wlan0\t00000000\t011FA8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+                     wlan0\t001FA8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+        let mask = mask_from_route_table(table).expect("no mask");
+        assert_eq!(mask, [255, 255, 255, 0]);
+        assert_eq!(mask_prefix(mask), 24);
+        // A default route with a real mask is the LAN's mask.
+        let other = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
+                     wlan0\t00000000\t011FA8C0\t0003\t0\t0\t0\t00FFFFFF\n";
+        assert_eq!(mask_from_route_table(other), Some([255, 255, 255, 0]));
     }
 
     #[test]
